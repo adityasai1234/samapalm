@@ -119,10 +119,13 @@ def test_sqi_best_fused_and_rates_recover_72_bpm(pi_run, cfg):
     assert best in sqi and "__" in best
     for key in (best, "POS__thenar", "CHROM__central_palm", "GREEN__fused"):
         assert abs(sqi[key]["hr_bpm"] - HR_BPM) <= 1.0, key
-    # 2SR on the 14 ROI means (the documented fallback when no patch grid exists) estimates its subspace from
-    # 14 "pixels" instead of hundreds; it is held to 3 bpm, the patch-grid 2SR path to 1 bpm elsewhere
         assert set(sqi[key]) >= {"sqi", "snr_db", "hr_bpm", "template_corr", "skewness", "kurtosis"}
-    assert abs(sqi["2SR__roi_set"]["hr_bpm"] - HR_BPM) <= 3.0
+    # 2SR needs per-pixel patches; on the 14 ROI means its 3-D subspace is ill-conditioned (near-degenerate
+    # eigenvalues, so the HR is BLAS-dependent). It is still produced, but flagged unreliable and kept out of
+    # fusion and best-selection rather than reported as a trustworthy number.
+    assert sqi["2SR__roi_set"]["reliable"] is False
+    assert sqi["2SR__fused"]["reliable"] is False
+    assert sqi["best"].split("__", 1)[0] != "2SR"
     assert sqi["POS__thenar"]["sqi"] > sqi["POS__hypothenar"]["sqi"]
     assert sqi["fused"]["method"] == best.split("__")[0] and abs(sqi["fused"]["hr_bpm"] - HR_BPM) <= 1.0
     assert best.split("__", 1)[1] in ("whole_palm", "fused") and sqi["selection"]["mode"] == "consensus_sqi"  # D-023

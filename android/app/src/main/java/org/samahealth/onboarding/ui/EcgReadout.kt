@@ -13,7 +13,7 @@ import java.util.Locale
  * A grade on its own ("Borderline") says what to do about the recording but nothing about what was in it, so
  * the rate, the beat count and the two signal-quality numbers the grade is built from are shown beside it.
  *
- * "Confidence" here is the grade restated, and it is confidence in the measurement, not in a diagnosis: it
+ * "Confidence" here is the grade restated, and it is confidence in the measurement, not in a clinical interpretation: it
  * says how well the beats could be picked out, never how normal they were. Naming a rhythm is the study
  * clinician's job (D-037), so nothing here does, and where a Kardia export carries the device's own printed
  * determination that is shown as the device's word rather than folded into ours.

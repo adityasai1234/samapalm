@@ -30,8 +30,10 @@ import math
 import os
 import re
 import shutil
+import signal
 import sys
-from collections.abc import Iterator, Mapping
+import threading
+from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -535,7 +537,7 @@ def _json_default(o):
 def run_capture(source, marker: SyncMarker, out_dir: str | os.PathLike, clip_id: str, video_seconds: float,
                 kardia_duration_s: float | None, crop: Mapping | None, meta_static: Mapping,
                 led_block: Mapping | None, thumb_block: Mapping | None, motion_threshold_dn: float,
-                motion_subsample: int, overwrite: bool = False) -> dict:
+                motion_subsample: int, overwrite: bool = False, stop_flag: Callable[[], bool] | None = None) -> dict:
     """Stream frames from ``source`` to ``<clip_id>.raw`` + ``<clip_id>_pts.csv`` and write ``<clip_id>_meta.json``.
 
     The marker schedule starts from the first frame's SensorTimestamp; the loop ends once a frame's sensor
@@ -561,6 +563,7 @@ def run_capture(source, marker: SyncMarker, out_dir: str | os.PathLike, clip_id:
 
     t0 = start_wall = None
     n = 0
+    stopped_early = False
     prev_hi = None
     energies: list[float] = []
     lux, temps, again, dgain, expo = [], [], [], [], []
@@ -575,6 +578,9 @@ def run_capture(source, marker: SyncMarker, out_dir: str | os.PathLike, clip_id:
                     t0, start_wall = int(fr.sensor_ts_ns), int(fr.wall_ns)
                     marker.schedule(t0, video_seconds, kardia_duration_s)
                 if (int(fr.sensor_ts_ns) - t0) >= round(float(video_seconds) * 1e9):
+                    break
+                if stop_flag is not None and stop_flag():
+                    stopped_early = True
                     break
                 packed = fr.packed
                 if crop_rect:
@@ -617,6 +623,7 @@ def run_capture(source, marker: SyncMarker, out_dir: str | os.PathLike, clip_id:
         "raw_bytes": raw_path.stat().st_size, "frame_bytes": out_stride * out_h,
         "sync_schedule": marker.schedule_info, "sync_events_csv": str(marker.events_csv_path),
         "all_gpio_ok": all(r["gpio_ok"] for r in marker.rows) if marker.rows else None, "n_sync_rows": len(marker.rows),
+        "stopped_early": stopped_early,
     })
     missing = [k for k in META_KEYS if k not in meta]
     if missing:
@@ -661,6 +668,10 @@ def main(config_path: str | os.PathLike | None, study_id: str, clip_id: str, out
 
     try:
         register_features()
+        stop_event = threading.Event()
+        if threading.current_thread() is threading.main_thread():
+            for _sig in (signal.SIGINT, signal.SIGTERM):
+                signal.signal(_sig, lambda *_a: stop_event.set())
         cam, cap = ucfg["camera"], ucfg.get("capture", {})
         seconds = float(video_seconds if video_seconds is not None else cap.get("video_seconds", pcfg.get("study.video_seconds")))
         kardia_s = pcfg.get("study.kardia_duration_s", None)
@@ -695,7 +706,7 @@ def main(config_path: str | os.PathLike | None, study_id: str, clip_id: str, out
                                                                               for k, v in camera_controls(ucfg, crop).items()}},
             }
             meta = run_capture(source, marker, out_dir, clip_id, seconds, kardia_s, crop, meta_static, led_block,
-                               thumb_block, motion_thr, motion_sub, overwrite=overwrite)
+                               thumb_block, motion_thr, motion_sub, overwrite=overwrite, stop_flag=stop_event.is_set)
         finally:
             marker.close()
         print(json.dumps({"clip_id": clip_id, "n_frames_written": meta["n_frames_written"], "width": meta["width"],

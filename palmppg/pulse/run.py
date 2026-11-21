@@ -152,8 +152,10 @@ def _grid_fs(t: np.ndarray, cfg: Config) -> float:
 
 
 def _sqi_summary(d: dict) -> dict:
-    return {k: (None if (isinstance(v, float) and not np.isfinite(v)) else v)
-            for k, v in d.items() if k in ("sqi", "snr_db", "hr_bpm", "template_corr", "skewness", "kurtosis", "n_windows")}
+    out = {k: (None if (isinstance(v, float) and not np.isfinite(v)) else v)
+           for k, v in d.items() if k in ("sqi", "snr_db", "hr_bpm", "template_corr", "skewness", "kurtosis", "n_windows")}
+    out["reliable"] = True
+    return out
 
 
 def _json_default(o):
@@ -198,6 +200,7 @@ def select_best(sqi: dict, cfg: Config) -> tuple[str | None, dict]:
     mode = str(cfg.get("pulse.best_selection", "consensus_sqi"))
     tol = float(cfg.get("pulse.consensus_tol_bpm", 5.0))
     cands = [k for k, v in sqi.items() if isinstance(v, dict) and SEP in k and k.split(SEP, 1)[1] in rois
+             and v.get("reliable", True)
              and v.get("sqi") is not None and v.get("hr_bpm") is not None and np.isfinite(v["hr_bpm"])]
     if not cands:
         cands = [k for k, v in sqi.items() if isinstance(v, dict) and SEP in k and v.get("sqi") is not None]
@@ -326,6 +329,13 @@ def run_pulse(camera_dir, camera: str, cfg: Config, timeline, patches_path=None,
         res = snr_band_sqi(fused_r[lo:hi] if enough else fused_r, fs, band_rate, window_s, step_s, ibi_bounds_s=ibi_bounds)
         sqi[fkey] = _sqi_summary(res)
         fused_by_method[m] = fkey
+    # 2SR on ROI means is ill-conditioned (near-degenerate eigenvalues from ~14 "pixels", so the HR is
+    # BLAS-dependent). Flag its entries unreliable so select_best skips them; the trace stays for audit.
+    if details["ssr_input"] == "roi_means":
+        for k in (f"2SR{SEP}roi_set", f"2SR{SEP}fused"):
+            if k in sqi:
+                sqi[k]["reliable"] = False
+        details["ssr_note"] = "2SR needs per-pixel patches; roi_means subspace is ill-conditioned"
     # best and fused summary (D-023: pre-specified large-area candidates, consensus-weighted SQI)
     best, selection = select_best(sqi, cfg)
     sqi["best"] = best

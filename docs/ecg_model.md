@@ -262,7 +262,7 @@ Results: `docs/results/ecgfounder_public_improvements.json`.
   the analysis plan with the H6 threshold, not in this runner. The public fit is a starting point; refit it on
   the study's own clinician-read strips before relying on it.
 * Other open models: ECG-FM (Bo Wang lab) is a 12-lead, 5 s model, and its published off-the-shelf rhythm model
-  generalised poorly to new settings without fine-tuning. HuBERT-ECG reports 0.88-0.92 AUROC on single-lead
+  transferred poorly to new settings without fine-tuning. HuBERT-ECG reports 0.88-0.92 AUROC on single-lead
   benchmarks. Neither gives a reason to expect better than ECGFounder's 0.97-0.98 on Kardia lead I, so neither
   was run here.
 

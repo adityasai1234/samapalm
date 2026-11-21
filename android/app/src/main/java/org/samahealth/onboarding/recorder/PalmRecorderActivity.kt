@@ -215,6 +215,7 @@ class PalmRecorderActivity : Activity() {
     private var tones: ToneGenerator? = null
 
     private var clock: ClockBridge? = null
+    private var piTrigger: PiTrigger? = null
     private val ble by lazy { BleKardia(this) }
     private val pulse = PulseMeter()
     private val ppgRing = FloatArray(6 * FPS)
@@ -307,6 +308,7 @@ class PalmRecorderActivity : Activity() {
         })
 
         outDir = File(getExternalFilesDir(null), studyId).apply { mkdirs() }
+        piTrigger = PiTrigger.fromConfig(this, intent)
 
         val perms = mutableListOf(Manifest.permission.CAMERA, Manifest.permission.RECORD_AUDIO)
         if (Build.VERSION.SDK_INT >= 31) {
@@ -821,6 +823,7 @@ class PalmRecorderActivity : Activity() {
         ble.startCapture(File(outDir, "${clipId}_ecg_packets.csv"))
         ecgStartRefNs = SystemClock.elapsedRealtimeNanos()
         ecgCapturing = true
+        piTrigger?.start(studyId, studyId, clipId, RECORD_SECONDS)
         val settleMs = maxOf(SETTLE_MS, ECG_LEAD_IN_MS - LOCK_SETTLE_MS - START_TONE_MS - 100L)
         // Phase 2: pin everything at the settled values, then roll.
         handler.postDelayed({ lockAndRecord(dev, s) }, settleMs)
@@ -930,6 +933,7 @@ class PalmRecorderActivity : Activity() {
         finishing = true
         recording = false
         stopWasCancelled = cancelled
+        piTrigger?.stop()
         handler.removeCallbacksAndMessages(null)
         try { session?.stopRepeating() } catch (_: Exception) {}
         try { recorder?.stop() } catch (e: Exception) { Log.e(TAG, "recorder stop", e) }
@@ -1321,6 +1325,7 @@ class PalmRecorderActivity : Activity() {
         } else {
             sb.append("$studyId · $clipId · $captureMode · torch ${if (torchOn) "on" else "off"}\n")
         }
+        piTrigger?.let { sb.append(it.status).append('\n') }
         sb.append(ble.statusLine)
         if (ble.streaming) sb.append("  pkts ${ble.packetCount}  samples ${ble.loggedSamples}")
         if (ble.nudgeCount > 0) sb.append("  nudged ${ble.nudgeCount}x (${ble.lastNudge})")

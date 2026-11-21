@@ -7,6 +7,7 @@
 | `clock_sync.sh` | `chronyc makestep` at shift start/end and the `clock_sync_log.csv` row; manual Kardia tablet row | 4.1 |
 | `pi_provision.sh` | NetworkManager hotspot autojoin at a fixed address, and the boot-time clock-step unit | 4.1 |
 | `offload.sh` | rsync to the SSD/laptop, SHA-256 manifest from the source verified on the copy, completeness check and `COMPLETE.flag` | 4.6 |
+| `trigger_server.py` | networked start/stop of `capture_pi` from the phone over the hotspot (token-guarded); the app's record button drives both devices | 4.6 |
 | `phone_settings.md` | OnePlus 12 operator checklist | 5 |
 | `android/` | Open Camera route and its limitation; the onboarding app recorder (clip + ECG on one clock) | 5, 4.6 |
 
@@ -35,6 +36,27 @@ On the Pi (real run), in this order: `clock_sync.sh <operator>` at shift start, 
 Exit code 2 means a preflight refusal (free space below `capture.min_free_gb`, or no `makestep` row for this
 unit dated today); fix the cause and re-run. The script writes `clip1.raw`, `clip1_pts.csv`, `clip1_meta.json`
 and `sync_events.csv`; a re-shoot uses `--clip-id clip1b` (the marker log then goes to `sync_events_clip1b.csv`).
+
+## Networked start/stop trigger (the phone drives the Pi)
+
+`trigger_server.py` lets the SamaPalm app start and stop the Pi capture over the hotspot, so one button on
+the phone records both devices. It does not replace the optical marker: fine alignment is still done from the
+marker after offload (D-036). It shells out to `capture_pi.py`, so every preflight gate (free space, clock
+step) still applies and a refusal comes straight back to the phone. One capture runs at a time; `/stop`
+finalises the clip cleanly (capture_pi handles SIGTERM, so the raw, pts and meta are complete and
+`meta.capture_extra.stopped_early` is set).
+
+Run it on the Pi (no sudo needed; a `--user` systemd unit or the provisioning step can autostart it later):
+
+```
+python -m palmppg.capture.trigger_server --host 0.0.0.0 --port 8787 --token <shared-secret> --study-root /data/study
+# or set SAMA_TRIGGER_TOKEN / SAMA_STUDY_ROOT in the environment
+```
+
+Endpoints (all but `/health` need the `X-Sama-Token` header): `GET /health`, `GET /status`,
+`POST /start {study_id, participant_id|out_dir, clip_id, video_seconds, operator, dept}`, `POST /stop`.
+The app reads the Pi URL and token from intent extras (`pi_url`, `pi_token`) or the `sama_settings` prefs
+(`pi_base_url`, `pi_token`); with neither set, the trigger is off and the app records exactly as before.
 
 ## Bench acceptance procedure (protocol section 4.5), step by step
 

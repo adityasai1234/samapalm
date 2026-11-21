@@ -309,7 +309,7 @@ rationale, and what would change it. Provisional entries are the ones waiting on
   was dropping all four. The regulated device's own label was being parsed and discarded. It is now carried
   through and shown as the device's word, kept apart from the operator's `kardia_determination` answer so it
   cannot quietly fill in a CRF question. Beside it the app shows what it measured itself and a confidence,
-  which is the signal-quality grade restated: it is confidence in the number, never in a diagnosis, and a test
+  which is the signal-quality grade restated: it is confidence in the number, never in a clinical interpretation, and a test
   asserts the readout never emits a rhythm name of its own (D-037 keeps that for the clinician).
 
 - **D-046 (2026-11-05) The study keeps the pretrained ECGFounder; fine-tuning on public Kardia data is not worth

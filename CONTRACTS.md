@@ -138,6 +138,7 @@ Columns: `event_id, kind, pattern, mono_ns, wall_ns, gpio_ok`. `kind` in {`start
 * `clip1_ecg_meta.json` additional keys (onboarding app recorder, D-040): `lead_in_s, lead_out_s, window_note`.
 
 ### 3.6 ECG
+* ECG source order (D-047): `phone/<clip>_ecg_samples.csv` (onboarding app BLE capture, phone clock; `t_ref_ns` of sample 0 becomes `ecg_t0_ref_ns`, `export_format` `ble_phone`; a Kardia Card leaves `lead2_*` at zero), then the ATC, then the PDF. With `phone/<clip>_frames.csv` and an accepted simultaneous phone map the sync layer maps it with method `phone_clock`.
 * `ecg/kardia_####.atc`: AliveCor ATC v1 chunk file. Header: `b"ALIVE"` + 3 version bytes (8 bytes). Then
   blocks: `u32 length` (LE), `4-byte id`, `data[length]`, `u32 crc32`. Blocks: `info` (date 32 B ASCII ISO8601,
   uuid 40 B, phone udid 44 B, phone model 32 B, recorder sw 32 B, recorder hw 32 B, location 52 B), `fmt ` (u8 format,

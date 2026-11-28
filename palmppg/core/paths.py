@@ -76,6 +76,14 @@ class ParticipantPaths:
         """Optional per-frame camera control log written by SamaPalmRecorder (CONTRACTS 3.5)."""
         return self.phone / f"{clip_id}_controls.csv"
 
+    def phone_ecg_samples(self, clip_id: str = "clip1") -> Path:
+        """BLE Kardia samples stamped on the phone clock by the onboarding app (CONTRACTS 3.5, D-047)."""
+        return self.phone / f"{clip_id}_ecg_samples.csv"
+
+    def phone_sync(self, clip_id: str = "clip1") -> Path:
+        """The onboarding app's `<clip>_sync.json` (clip_window, BLE timing notes)."""
+        return self.phone / f"{clip_id}_sync.json"
+
     def ecg_atc(self) -> Path | None:
         hits = sorted(self.ecg.glob("kardia_*.atc"))
         return hits[0] if hits else None

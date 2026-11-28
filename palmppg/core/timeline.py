@@ -24,7 +24,7 @@ SyncGrade = Literal["fine", "coarse", "none"]
 SYNC_GRADES: tuple[str, ...] = ("fine", "coarse", "none")
 
 # Methods, from best to worst. Only the first group can support a 'fine' grade.
-FINE_METHODS = {"led_pattern", "audio_beep", "artefact_lift", "identity"}
+FINE_METHODS = {"led_pattern", "audio_beep", "artefact_lift", "identity", "phone_clock"}
 COARSE_METHODS = {"thumb_contact", "xcorr_hr", "wall_clock", "file_mtime"}
 
 

@@ -107,3 +107,27 @@ def test_caller_search_window_and_prefer_pdf(tmp_path, cfg):
     assert art["search_from_s"] == 25.0 and art["search_source"] == "caller"
     res2 = process_ecg(pp, clip_dir, cfg, prefer="pdf")
     assert res2["export_format"] == "pdf" and res2["ecg_digitised"] is True and abs(res2["duration_s"] - 20.0) < 0.05
+
+
+def test_process_ecg_prefers_phone_ble_capture_and_searches_from_the_clip_window(tmp_path, cfg):
+    """D-047: the onboarding app's phone-clock CSV wins over an ATC, and the 10 s lead-in (D-040) moves the lift search."""
+    lead_in, t0 = 10.0, 9_000_000_000_000
+    syn = simulated_ecg(duration_s=80.0, hr_bpm=70.0, rsa_bpm=2.0, noise_mv=0.01, seed=23)
+    lift = lead_in + cfg.get("study.video_seconds") - cfg.get("sync.p2.at_s_before_end") + 0.9
+    x, _ = add_lift_artefact(syn["x"], FS, lift, step_mv=3.0, ring_mv=1.5)
+    pp = write_participant(tmp_path / "study", "SWHT-PP-003-0002", ecg_mv=x[:6000], clinician=CLINICIAN)
+    pp.phone.mkdir(parents=True, exist_ok=True)
+    t_ref = t0 + np.round(np.arange(x.size) * 1e9 / FS).astype(np.int64)
+    pd.DataFrame({"t_ref_ns": t_ref, "sample_idx": np.arange(x.size), "lead1_raw": 0, "lead2_raw": 0,
+                  "lead1_mv": x, "lead2_mv": 0.0}).to_csv(pp.phone_ecg_samples("clip1"), index=False)
+    pp.phone_sync("clip1").write_text(json.dumps({"clip_window": {"clip_start_ref_ns": t0 + int(lead_in * 1e9)},
+                                                  "ecg": {"missing_samples_zero_filled": 0}}))
+    clip_dir = WorkLayout(tmp_path / "work").clip("SWHT-PP-003-0002", "clip1")
+    res = process_ecg(pp, clip_dir, cfg)
+    assert res["export_format"] == "ble_phone" and res["t0_ref_ns"] == t0 and res["n_samples"] == x.size
+    assert res["fs"] == pytest.approx(FS, rel=1e-6)
+    art = json.loads((clip_dir / "ecg" / "artefact.json").read_text())
+    assert art["search_source"] == "phone_clip_window" and art["search_from_s"] > lead_in
+    assert res["artefact"]["found"] and abs(res["artefact"]["onset_t_ecg_s"] - lift) < 0.05
+    feats = json.loads((clip_dir / "ecg" / "ecg_features.json").read_text())
+    assert feats["ecg_t0_ref_ns"] == t0 and feats["ecg_clip_start_s"] == pytest.approx(lead_in)

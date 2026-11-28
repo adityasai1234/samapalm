@@ -68,11 +68,47 @@ def write_json(obj, path: Path) -> Path:
     return path
 
 
-def load_ecg_source(pp: ParticipantPaths, cfg: Config, prefer: str = "atc") -> dict:
-    """Pick the ECG export (ATC preferred, PDF fallback) and return {samples_mv, fs, export_format,
-    ecg_digitised, source_file, atc (parse result | None), digitiser (result | None), problems}."""
+def read_phone_ecg(path: Path, clip_start_ref_ns: int | None = None) -> dict:
+    """`phone/<clip>_ecg_samples.csv` (onboarding app BLE capture, D-047) -> lead I in mV, fs from the `t_ref_ns`
+    span, `t0_ref_ns` (phone clock of sample 0) and, given the app's clip start, where the clip starts in ECG
+    seconds. A Kardia Card leaves `lead2` at zero; it is not read."""
+    df = pd.read_csv(path, usecols=["t_ref_ns", "lead1_mv"])
+    if len(df) < 2:
+        raise ValueError(f"{path.name}: fewer than 2 samples")
+    t = df["t_ref_ns"].to_numpy(dtype=np.int64)
+    fs = (len(t) - 1) * 1e9 / float(t[-1] - t[0])
+    clip_start_s = None if clip_start_ref_ns is None else (int(clip_start_ref_ns) - int(t[0])) / 1e9
+    return {"samples_mv": df["lead1_mv"].to_numpy(dtype=float), "fs": fs, "t0_ref_ns": int(t[0]),
+            "clip_start_s": clip_start_s}
+
+
+def load_ecg_source(pp: ParticipantPaths, cfg: Config, prefer: str = "atc", clip_id: str = "clip1") -> dict:
+    """Pick the ECG source and return {samples_mv, fs, export_format, ecg_digitised, source_file, atc (parse result
+    | None), digitiser (result | None), t0_ref_ns, clip_start_s, problems}.
+
+    Order: the onboarding app's phone-clock BLE capture (`phone/<clip>_ecg_samples.csv`, D-047) when present,
+    then ATC, then PDF (`prefer="pdf"` swaps the last two)."""
     atc_path, pdf_path = pp.ecg_atc(), pp.ecg_pdf()
     problems: list[str] = []
+    ble = pp.phone_ecg_samples(clip_id)
+    if ble.exists():
+        app_sync = {}
+        if pp.phone_sync(clip_id).exists():
+            try:
+                app_sync = json.loads(pp.phone_sync(clip_id).read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError) as exc:
+                problems.append(f"app sync.json unreadable: {exc}")
+        win = app_sync.get("clip_window") or {}
+        try:
+            got = read_phone_ecg(ble, win.get("clip_start_ref_ns"))
+        except (OSError, ValueError, KeyError) as exc:
+            problems.append(f"phone ECG unreadable: {exc}")
+        else:
+            missing = (app_sync.get("ecg") or {}).get("missing_samples_zero_filled")
+            if missing:
+                problems.append(f"phone ECG: {missing} BLE samples zero-filled")
+            return {**got, "export_format": "ble_phone", "ecg_digitised": False, "source_file": ble.name,
+                    "atc": None, "digitiser": None, "problems": problems}
     order = ("atc", "pdf") if prefer == "atc" else ("pdf", "atc")
     for kind in order:
         if kind == "atc" and atc_path is not None:
@@ -136,7 +172,7 @@ def process_ecg(participant_paths: ParticipantPaths, work_clip_dir: str | Path, 
     out_dir.mkdir(parents=True, exist_ok=True)
     problems: list[str] = []
 
-    src = load_ecg_source(pp, cfg, prefer=prefer)
+    src = load_ecg_source(pp, cfg, prefer=prefer, clip_id=clip_id)
     problems.extend(src["problems"])
     mv = np.asarray(src["samples_mv"], dtype=np.float64)
     fs = float(src["fs"])
@@ -173,11 +209,19 @@ def process_ecg(participant_paths: ParticipantPaths, work_clip_dir: str | Path, 
 
     # fine-anchor artefact (section 4.3) on the mains-notched signal: the notch removes the 50 Hz slew
     # floor while the band-pass is skipped so the lead-off edge keeps its full height and sharpness
-    search = default_search_from_s(cfg, duration)
+    lead_in = src.get("clip_start_s")
     if search_from_s is not None:
+        search = default_search_from_s(cfg, duration)
         search["search_from_s"] = float(search_from_s)
         search["source"] = "caller"
+    elif lead_in is not None and 0.0 <= lead_in < duration:
+        # the app opens the ECG before the clip (D-040): the lift is P2 seconds after the clip start, not the ECG's
+        search = default_search_from_s(cfg, duration - lead_in)
+        search["search_from_s"] += lead_in
+        search["p2_expected_ecg_s"] += lead_in
+        search["source"] = "phone_clip_window"
     else:
+        search = default_search_from_s(cfg, duration)
         search["source"] = "default_from_config"
     notched = notch(np.where(np.isfinite(mv), mv, np.nanmedian(mv)), fs, float(cfg.get("ecg.notch_hz")))
     art = artefact_onset(notched, fs, search["search_from_s"], cfg=cfg)
@@ -199,6 +243,7 @@ def process_ecg(participant_paths: ParticipantPaths, work_clip_dir: str | Path, 
     feats.update({
         "fs": fs, "n_samples": int(n), "ecg_duration_s": float(duration), "ecg_digitised": bool(src["ecg_digitised"]),
         "export_format": src["export_format"], "source_file": src["source_file"],
+        "ecg_t0_ref_ns": src.get("t0_ref_ns"), "ecg_clip_start_s": lead_in,
         "start_time": atc["start_time"].isoformat() if (atc and atc["start_time"] is not None) else None,
         "crc_ok_all": bool(all(atc["crc_ok"].values())) if atc else None,
         "clipped_frac": float(atc["clipped_frac"]) if atc else None,
@@ -223,6 +268,7 @@ def process_ecg(participant_paths: ParticipantPaths, work_clip_dir: str | Path, 
     return {
         "study_id": pp.study_id, "clip_id": clip_id, "export_format": src["export_format"],
         "ecg_digitised": bool(src["ecg_digitised"]), "fs": fs, "n_samples": int(n), "duration_s": float(duration),
+        "t0_ref_ns": src.get("t0_ref_ns"),
         "n_peaks": int(rp["n_peaks"]), "agree_frac": rp["agree_frac"], "hr_mean_bpm": feats["hr_mean_bpm"],
         "artefact": {"found": bool(art["found"]), "onset_t_ecg_s": art["onset_t_s"], "score": art["score"]},
         "clinician_rhythm": clin["rhythm"] if clin else None, "registered_columns": len(cols),

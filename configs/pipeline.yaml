@@ -41,6 +41,12 @@ sync:
     k_mad: 8.0
     margin: 1.5                     # excursion must exceed the clean-window maximum by this factor (ignores QRS)
   pat_window_ms: [120, 450]
+  ble_ecg:                        # ECG stamped on the phone clock by the onboarding app (D-047)
+    latency_s: 0.0                # BLE minimum transport delay subtracted from the phone_clock map; set from bench clips
+    latency_unc_s: 0.015          # stated uncertainty of that delay (about one BLE connection interval)
+    latency_flag_s: 0.05          # flag when the artefact-lift anchor disagrees with phone_clock by more than this
+    pts_tol_s: 0.0005             # PTS <-> sensor-stamp match tolerance
+    pts_min_match_frac: 0.9
 
 window:
   static_colour_s: 2.0

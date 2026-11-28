@@ -323,3 +323,20 @@ rationale, and what would change it. Provisional entries are the ones waiting on
   validation threshold is 0.78, not 0.5), and the polarity check flips one CinC strip in five. Neither set is
   from an Indian or South Asian population, so the ethics position in docs/ecg_model.md is unchanged. Details
   and the command to reproduce: docs/ecg_model.md section 5, `tools/ecgfounder_public_eval.py`.
+
+- **D-047 (2026-11-29) The BLE ECG reaches the reference clock through the phone's clock, not through the thumb.**
+  The onboarding app stamps the Kardia Card samples (`<clip>_ecg_samples.csv`, `t_ref_ns`) and every captured
+  camera frame (`<clip>_frames.csv`, `sensor_ts_ns`) on the phone's CLOCK_BOOTTIME, but the pipeline read the ECG
+  from ATC/PDF only and mapped it through the thumb-contact/lift artefacts, so the best timing we capture was
+  discarded and a clip without a clean lift could never grade `fine`. Now `load_ecg_source` reads the phone CSV
+  first, and `build_timeline` (given `phone_ecg`) composes ECG -> phone sensor clock -> container PTS -> reference
+  through the accepted simultaneous phone map (LED or beep), method `phone_clock`, which outranks `artefact_lift`.
+  The PTS bridge is matched by time, not frame index, because `frames.csv` counts every capture and the encoder
+  can drop or pre-roll frames; it must match 90 percent of PTS within 0.5 ms or the map is refused and the old
+  anchors stand (`phone_clock_bridge_rejected`). The ECG stamps are late by the BLE link's minimum transport
+  delay; `sync.ble_ecg.latency_s` (default 0) subtracts it, and when the artefact anchor is also found the gap
+  between the two is reported as `ble_latency_estimate_s` so bench clips can set that value. The artefact search
+  now starts from the app's `clip_window`, since the ECG opens 10 s before the clip (D-040). Grade rules are
+  unchanged: `fine` still needs P1, P2 and HR cross-correlation agreement. **Not yet verified on hardware:**
+  tested on simulated sets only (`tests/test_sync_phone_clock.py`); the PTS-equals-sensor-stamp behaviour of the
+  OnePlus 12 encoder and the BLE delay must be checked on the first bench clips.

@@ -59,6 +59,8 @@ _FEATURES: tuple[tuple[str, dict], ...] = (
     ("sync__thumb_lift_t_ref_s", {"description": "thumb-lift frame time near P2", "units": "s"}),
     ("sync__wall_vs_thumb_disagreement_s", {"description": "wall-clock vs thumb anchor", "units": "s", "requires_ecg": True}),
     ("sync__wall_vs_thumb_flag", {"description": "disagreement above clock.wall_vs_meta_disagreement_s", "requires_ecg": True}),
+    ("sync__ecg_ble_latency_estimate_s", {"description": "phone_clock minus artefact-lift ECG offset (BLE delay, D-047)",
+                                          "units": "s", "requires_ecg": True}),
     ("sync__xcorr_lag_s", {"description": "HR cross-correlation lag (includes mean PAT)", "units": "s", "requires_ecg": True}),
     ("sync__xcorr_peak", {"description": "HR cross-correlation peak", "requires_ecg": True}),
     ("sync__xcorr_margin", {"description": "peak minus second-best peak", "requires_ecg": True}),
@@ -145,7 +147,8 @@ def build_timeline(study_id: str, clip_id: str, pi_meta: Mapping, pts_df: pd.Dat
                    led_trace_pi, led_trace_phone=None, phone_pts_s=None, phone_audio=None, thumb_trace_pi=None,
                    ecg: Mapping | None = None, ppg_rate_series=None, cfg: Config | None = None,
                    capture_mode: str | None = None, phone_meta: Mapping | None = None,
-                   phone_sync_events_df: pd.DataFrame | None = None) -> tuple[Timeline, dict]:
+                   phone_sync_events_df: pd.DataFrame | None = None,
+                   phone_ecg: Mapping | None = None) -> tuple[Timeline, dict]:
     """Assemble the per-clip Timeline and sync report from every sync source (protocol section 4).
 
     Inputs (shapes per CONTRACTS):
@@ -164,6 +167,10 @@ def build_timeline(study_id: str, clip_id: str, pi_meta: Mapping, pts_df: pd.Dat
         wall-clock part of the sequential phone map, and ``exposure_ns`` centres the LED edges on the exposure
         (without it the phone LED edges carry a bias of half the exposure, below half a frame period). ``phone_sync_events_df``: the marker log of the separate
         phone scan in sequential mode (defaults to ``sync_events_df``).
+      * ``phone_ecg``: ``{ecg_t0_ns, sensor_ts_ns}`` when the onboarding app recorded the ECG: the phone-clock
+        stamp of ECG sample 0 (``<clip>_ecg_samples.csv``) and every captured frame's stamp (``<clip>_frames.csv``).
+        With an accepted simultaneous phone map this gives the ``phone_clock`` ECG map (D-047), which outranks
+        the thumb anchors; the artefact anchor, when also found, then measures the BLE delay.
 
     Returns ``(Timeline, report)``. The report is JSON-serialisable (``write_sync_json``) and carries every
     offset, residual and flag. ECG-dependent and pulse analyses end at the P2 onset (D-002) through the
@@ -323,7 +330,8 @@ def build_timeline(study_id: str, clip_id: str, pi_meta: Mapping, pts_df: pd.Dat
 
     # ---------------------------------------------------------------- ECG anchors
     ecg_rep: dict = {"thumb_contact": None, "wall_clock": None, "anchor_comparison": None, "thumb_lift": None,
-                     "fine": None, "map": None, "coverage_ref_s": None, "xcorr": None}
+                     "fine": None, "map": None, "coverage_ref_s": None, "xcorr": None,
+                     "phone_clock": None, "ble_latency_estimate_s": None}
     coarse_unc = float(cfg.get("sync.coarse_anchor_uncertainty_s"))
     fine_unc = float(cfg.get("sync.fine_anchor_uncertainty_s"))
     k_mad = float(cfg.get("sync.artefact.k_mad"))
@@ -403,6 +411,21 @@ def build_timeline(study_id: str, clip_id: str, pi_meta: Mapping, pts_df: pd.Dat
     elif art is None:
         flags.append("ecg_artefact_missing")
 
+    # phone clock (D-047): the onboarding app stamps the BLE ECG and the camera frames on one phone clock
+    if phone_ecg is not None:
+        pc = _phone_clock_ecg_map(tl, phone, phone_ecg, phone_pts_s, cfg, flags)
+        ecg_rep["phone_clock"] = pc["report"]
+        if pc["map"] is not None:
+            fine_map = ecg_map if fine_found else None
+            if fine_map is not None:
+                # the artefact anchor is independent of BLE: their gap measures the link's transport delay
+                est = pc["raw_offset_s"] - fine_map.offset_s
+                ecg_rep["ble_latency_estimate_s"] = est
+                if abs(pc["map"].offset_s - fine_map.offset_s) > float(_cfg(cfg, "sync.ble_ecg.latency_flag_s", 0.05)):
+                    flags.append("ble_latency_outside_tolerance")
+            ecg_map = pc["map"]
+            fine_found = True
+
     # ---------------------------------------------------------------- analysis window (D-002)
     static_s = float(cfg.get("window.static_colour_s"))
     tail_s = float(cfg.get("window.tail_exclusion_s"))
@@ -471,6 +494,44 @@ def build_timeline(study_id: str, clip_id: str, pi_meta: Mapping, pts_df: pd.Dat
         "flags": flags,
     }
     return tl, _jsonable(report)
+
+
+def _phone_clock_ecg_map(tl: Timeline, phone: Mapping, phone_ecg: Mapping, phone_pts_s, cfg: Config,
+                         flags: list[str]) -> dict:
+    """ECG native seconds -> reference through the phone clock (D-047).
+
+    ECG sample ``t`` sits at phone-sensor second ``t + c`` (``c`` = ECG t0 minus first frame stamp); the PTS bridge
+    puts that at PTS ``t + c - b``; the accepted ``phone_video`` map takes PTS to the reference. The configured BLE
+    latency is subtracted. Returns ``{map | None, raw_offset_s (before the latency), report}``.
+    """
+    rep: dict = {"used": False, "reason": "", "bridge": None}
+    out = {"map": None, "raw_offset_s": None, "report": rep}
+    pv = tl.maps.get("phone_video")
+    if pv is None or not phone.get("frame_pairing_allowed") or pv.method not in ("led_pattern", "audio_beep"):
+        rep["reason"] = "no accepted simultaneous phone map"
+        flags.append("phone_clock_no_phone_map")
+        return out
+    sensor = np.asarray(phone_ecg.get("sensor_ts_ns") if phone_ecg.get("sensor_ts_ns") is not None else [], dtype=np.int64)
+    pts = np.sort(np.fromiter(_phone_pts_lookup(phone_pts_s).values(), dtype=float))
+    tol = float(_cfg(cfg, "sync.ble_ecg.pts_tol_s", 0.0005))
+    from palmppg.ingest.timestamps import pts_to_sensor_offset
+
+    bridge = pts_to_sensor_offset(pts, sensor, tol_s=tol,
+                                  min_match_frac=float(_cfg(cfg, "sync.ble_ecg.pts_min_match_frac", 0.9)))
+    rep["bridge"] = bridge
+    if not bridge["accepted"] or phone_ecg.get("ecg_t0_ns") is None:
+        rep["reason"] = "PTS do not match the frame stamps" if not bridge["accepted"] else "ECG t0 missing"
+        flags.append("phone_clock_bridge_rejected")
+        return out
+    c = (int(phone_ecg["ecg_t0_ns"]) - int(sensor.min())) / 1e9
+    raw = float((c - bridge["offset_s"]) * (1.0 + pv.drift) + pv.offset_s)
+    lat = float(_cfg(cfg, "sync.ble_ecg.latency_s", 0.0))
+    unc = float(np.sqrt(pv.uncertainty_s ** 2 + tol ** 2 + float(_cfg(cfg, "sync.ble_ecg.latency_unc_s", 0.015)) ** 2))
+    cm = ClockMap("ecg", raw - lat, pv.drift, unc, "phone_clock", pv.n_anchors,
+                  notes=f"BLE ECG on the phone clock via {pv.method} phone map; BLE latency {lat * 1e3:.1f} ms subtracted")
+    rep.update({"used": True, "reason": "ok", "ecg_minus_first_frame_s": c, "latency_s": lat, "raw_offset_s": raw})
+    out.update({"map": cm, "raw_offset_s": raw})
+    return out
 
 
 def _sequential_phone(tl: Timeline, phone: dict, audio_res: Mapping[str, dict | None], events_df, t0_ref_ns: int,
@@ -580,6 +641,7 @@ def sync_feature_row(report: Mapping) -> dict:
         "sync__thumb_lift_t_ref_s": g("ecg", "thumb_lift", "t_s"),
         "sync__wall_vs_thumb_disagreement_s": g("ecg", "anchor_comparison", "disagreement_s"),
         "sync__wall_vs_thumb_flag": g("ecg", "anchor_comparison", "flag"),
+        "sync__ecg_ble_latency_estimate_s": g("ecg", "ble_latency_estimate_s"),
         "sync__xcorr_lag_s": g("ecg", "xcorr", "lag_s"),
         "sync__xcorr_peak": g("ecg", "xcorr", "peak"),
         "sync__xcorr_margin": g("ecg", "xcorr", "margin"),

@@ -467,6 +467,13 @@ def run_participant(layout: StudyLayout, study_id: str, work: WorkLayout, cfg: C
         if got:
             phone_inputs = got
 
+    # phone clock (D-047): ECG stamped by the onboarding app on the same clock as the phone's frames
+    phone_ecg = None
+    frames_csv = pp.phone_frames(clip_id)
+    if ecg_res and ecg_res.get("t0_ref_ns") is not None and frames_csv.exists():
+        phone_ecg = {"ecg_t0_ns": int(ecg_res["t0_ref_ns"]),
+                     "sensor_ts_ns": pd.read_csv(frames_csv, usecols=["sensor_ts_ns"])["sensor_ts_ns"].to_numpy(np.int64)}
+
     led_pi = traces.get("led")
     thumb_pi = traces.get("thumb")
 
@@ -475,7 +482,8 @@ def run_participant(layout: StudyLayout, study_id: str, work: WorkLayout, cfg: C
                               (led_pi[0], led_pi[1]) if led_pi else None,
                               led_trace_phone=phone_inputs.get("led"), phone_pts_s=phone_inputs.get("pts"),
                               phone_audio=phone_inputs.get("audio"), thumb_trace_pi=(thumb_pi[0], thumb_pi[1]) if thumb_pi else None,
-                              ecg=ecg_inputs, ppg_rate_series=ppg_rate, cfg=cfg, capture_mode=capture_mode, phone_meta=phone_meta or None)
+                              ecg=ecg_inputs, ppg_rate_series=ppg_rate, cfg=cfg, capture_mode=capture_mode, phone_meta=phone_meta or None,
+                              phone_ecg=phone_ecg)
 
     tl_v1 = log.run("timeline_v1", lambda: _timeline(None), required=True)[0]
     log.run("pulse_pi", lambda: run_pulse(pi_dir, "pi", cfg, tl_v1))

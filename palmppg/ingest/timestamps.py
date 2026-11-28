@@ -158,6 +158,46 @@ def phone_frame_times(pts_s: Sequence[float] | np.ndarray, clockmap: ClockMap | 
     return out
 
 
+def pts_to_sensor_offset(pts_s: Sequence[float] | np.ndarray, sensor_ts_ns: Sequence[int] | np.ndarray,
+                         tol_s: float = 0.0005, n_candidates: int = 15, min_match_frac: float = 0.9) -> dict:
+    """Offset that puts container PTS on the phone's sensor clock: ``sensor_s = pts_s + offset_s``.
+
+    ``sensor_s`` is seconds from the first ``sensor_ts_ns`` (``<clip>_frames.csv``, every *captured* frame, so it
+    may hold frames the encoder dropped). Matching is by time, never by index: each candidate offset
+    ``sensor[j] - pts[0]`` for the first ``n_candidates`` captures is scored by the fraction of PTS that land
+    within ``tol_s`` of a capture, and the best one is refined to the median residual of its matches.
+    ``accepted`` needs ``match_frac >= min_match_frac``; Android MediaRecorder PTS are normally the sensor stamps
+    re-based, which this checks rather than assumes.
+    """
+    pts = np.asarray(pts_s, dtype=float).reshape(-1)
+    ts = np.sort(np.asarray(sensor_ts_ns, dtype=np.int64).reshape(-1))
+    out = {"offset_s": None, "match_frac": 0.0, "n_matched": 0, "n_pts": int(pts.size), "tol_s": float(tol_s),
+           "residual_max_s": None, "accepted": False}
+    if pts.size == 0 or ts.size == 0:
+        return out
+    sensor = (ts - ts[0]) / 1e9
+    # ponytail: brute force over a few candidates; fine at a clip's ~1,800 frames
+    best = None
+    for j in range(min(n_candidates, sensor.size)):
+        off = sensor[j] - pts[0]
+        q = pts + off
+        k = np.clip(np.searchsorted(sensor, q), 1, sensor.size - 1)
+        near = np.where(np.abs(sensor[k - 1] - q) < np.abs(sensor[k] - q), sensor[k - 1], sensor[k])
+        resid = near - q
+        hit = np.abs(resid) <= tol_s
+        if best is None or hit.sum() > best[1].sum():
+            best = (off, hit, resid)
+    off, hit, resid = best
+    if hit.any():
+        off = float(off + np.median(resid[hit]))
+        resid = resid - np.median(resid[hit])
+    frac = float(hit.mean())
+    out.update({"offset_s": float(off), "match_frac": frac, "n_matched": int(hit.sum()),
+                "residual_max_s": float(np.max(np.abs(resid[hit]))) if hit.any() else None,
+                "accepted": bool(frac >= min_match_frac)})
+    return out
+
+
 # --------------------------------------------------------------------------- parquet helpers
 def write_frame_times(df: pd.DataFrame, path: str | os.PathLike) -> Path:
     """Write a frame_times table (parquet via pyarrow). CONTRACTS section 4 frame_times.parquet."""

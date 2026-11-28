@@ -170,7 +170,11 @@ def build_timeline(study_id: str, clip_id: str, pi_meta: Mapping, pts_df: pd.Dat
       * ``phone_ecg``: ``{ecg_t0_ns, sensor_ts_ns}`` when the onboarding app recorded the ECG: the phone-clock
         stamp of ECG sample 0 (``<clip>_ecg_samples.csv``) and every captured frame's stamp (``<clip>_frames.csv``).
         With an accepted simultaneous phone map this gives the ``phone_clock`` ECG map (D-047), which outranks
-        the thumb anchors; the artefact anchor, when also found, then measures the BLE delay.
+        the thumb anchors; the artefact anchor, when also found, then measures the BLE delay, and the map is
+        refused when it disagrees with that anchor by more than ``sync.ble_ecg.latency_flag_s`` or with the coarse
+        anchor by more than the artefact itself may. Optional ``decoded_y`` (decoded-mp4 ROI luma per phone
+        frame_idx) with ``roi_t_ns``/``roi_y`` (``<clip>_roi.csv``) settle a whole-frame-ambiguous PTS bridge.
+        ``ecg["duration_s"]``, when given, is the real ECG length used for ``coverage_ref_s``.
 
     Returns ``(Timeline, report)``. The report is JSON-serialisable (``write_sync_json``) and carries every
     offset, residual and flag. ECG-dependent and pulse analyses end at the P2 onset (D-002) through the
@@ -415,15 +419,23 @@ def build_timeline(study_id: str, clip_id: str, pi_meta: Mapping, pts_df: pd.Dat
     if phone_ecg is not None:
         pc = _phone_clock_ecg_map(tl, phone, phone_ecg, phone_pts_s, cfg, flags)
         ecg_rep["phone_clock"] = pc["report"]
-        if pc["map"] is not None:
-            fine_map = ecg_map if fine_found else None
-            if fine_map is not None:
-                # the artefact anchor is independent of BLE: their gap measures the link's transport delay
-                est = pc["raw_offset_s"] - fine_map.offset_s
-                ecg_rep["ble_latency_estimate_s"] = est
-                if abs(pc["map"].offset_s - fine_map.offset_s) > float(_cfg(cfg, "sync.ble_ecg.latency_flag_s", 0.05)):
-                    flags.append("ble_latency_outside_tolerance")
-            ecg_map = pc["map"]
+        cm = pc["map"]
+        rough = coarse_map or wall_map
+        if cm is not None and rough is not None and \
+                abs(cm.offset_s - rough.offset_s) > max(3.0 * rough.uncertainty_s, coarse_unc) + 0.5:
+            flags.append("phone_clock_vs_coarse_disagreement")
+            pc["report"].update({"used": False, "reason": f"offset {cm.offset_s:.3f} s vs coarse {rough.offset_s:.3f} s"})
+            cm = None
+        if cm is not None and fine_found:
+            # the artefact anchor is independent of BLE: their gap measures the link's transport delay
+            ecg_rep["ble_latency_estimate_s"] = pc["raw_offset_s"] - ecg_map.offset_s
+            if abs(cm.offset_s - ecg_map.offset_s) > float(_cfg(cfg, "sync.ble_ecg.latency_flag_s", 0.05)):
+                # two fine anchors disagree: keep the one that does not depend on the bridge or the BLE fit
+                flags.append("ble_latency_outside_tolerance")
+                pc["report"].update({"used": False, "reason": "disagrees with the artefact-lift anchor"})
+                cm = None
+        if cm is not None:
+            ecg_map = cm
             fine_found = True
 
     # ---------------------------------------------------------------- analysis window (D-002)
@@ -469,7 +481,7 @@ def build_timeline(study_id: str, clip_id: str, pi_meta: Mapping, pts_df: pd.Dat
     if ecg_map is not None:
         tl.set_map(ecg_map)
         ecg_rep["map"] = _map_dict(ecg_map)
-        dur = kardia_meta.get("duration_s") or cfg.get("study.kardia_duration_s", None)
+        dur = ecg.get("duration_s") or kardia_meta.get("duration_s") or cfg.get("study.kardia_duration_s", None)
         if dur is not None:
             ecg_rep["coverage_ref_s"] = [float(ecg_map.offset_s), float(ecg_map.offset_s + float(dur))]
     else:
@@ -512,13 +524,29 @@ def _phone_clock_ecg_map(tl: Timeline, phone: Mapping, phone_ecg: Mapping, phone
         flags.append("phone_clock_no_phone_map")
         return out
     sensor = np.asarray(phone_ecg.get("sensor_ts_ns") if phone_ecg.get("sensor_ts_ns") is not None else [], dtype=np.int64)
-    pts = np.sort(np.fromiter(_phone_pts_lookup(phone_pts_s).values(), dtype=float))
+    lookup = _phone_pts_lookup(phone_pts_s)
+    idx = sorted(lookup)
+    pts = np.array([lookup[i] for i in idx], dtype=float)
     tol = float(_cfg(cfg, "sync.ble_ecg.pts_tol_s", 0.0005))
-    from palmppg.ingest.timestamps import pts_to_sensor_offset
+    from palmppg.ingest.timestamps import pts_to_sensor_offset, resolve_bridge_by_content
 
-    bridge = pts_to_sensor_offset(pts, sensor, tol_s=tol,
+    bridge = pts_to_sensor_offset(pts, sensor, tol_s=tol, search_s=float(_cfg(cfg, "sync.ble_ecg.pts_search_s", 2.0)),
                                   min_match_frac=float(_cfg(cfg, "sync.ble_ecg.pts_min_match_frac", 0.9)))
     rep["bridge"] = bridge
+    dec = phone_ecg.get("decoded_y")
+    if bridge["ambiguous"] and dec is not None and phone_ecg.get("roi_t_ns") is not None and sensor.size \
+            and bridge["match_frac"] >= float(_cfg(cfg, "sync.ble_ecg.pts_min_match_frac", 0.9)):
+        dec_map = dec if isinstance(dec, Mapping) else dict(enumerate(np.asarray(dec, dtype=float)))
+        roi_t = (np.asarray(phone_ecg["roi_t_ns"], dtype=np.int64) - int(sensor.min())) / 1e9
+        res = resolve_bridge_by_content(bridge["candidates"], pts, [dec_map.get(i, np.nan) for i in idx], roi_t,
+                                        phone_ecg["roi_y"], tol_s=tol)
+        rep["content"] = res
+        if res["resolved"]:
+            bridge.update({"offset_s": res["offset_s"], "resolved_by": "roi_content", "accepted": True})
+    if bridge["ambiguous"] and not bridge["accepted"]:
+        rep["reason"] = "PTS match several whole-frame shifts equally and image content did not settle it"
+        flags.append("phone_clock_bridge_ambiguous")
+        return out
     if not bridge["accepted"] or phone_ecg.get("ecg_t0_ns") is None:
         rep["reason"] = "PTS do not match the frame stamps" if not bridge["accepted"] else "ECG t0 missing"
         flags.append("phone_clock_bridge_rejected")

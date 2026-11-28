@@ -68,18 +68,43 @@ def write_json(obj, path: Path) -> Path:
     return path
 
 
+HOLE_MIN_RUN = 3   # consecutive exact-zero raw counts that mark a zero-filled BLE gap rather than signal
+
+
+def _zero_runs(raw: np.ndarray, min_run: int = HOLE_MIN_RUN) -> np.ndarray:
+    """Mask of samples inside runs of at least ``min_run`` consecutive exact zeros."""
+    z = np.concatenate([[0], (raw == 0).astype(np.int8), [0]])
+    edges = np.flatnonzero(np.diff(z))
+    mask = np.zeros(raw.size, dtype=bool)
+    for start, stop in zip(edges[::2], edges[1::2]):
+        if stop - start >= min_run:
+            mask[start:stop] = True
+    return mask
+
+
 def read_phone_ecg(path: Path, clip_start_ref_ns: int | None = None) -> dict:
     """`phone/<clip>_ecg_samples.csv` (onboarding app BLE capture, D-047) -> lead I in mV, fs from the `t_ref_ns`
     span, `t0_ref_ns` (phone clock of sample 0) and, given the app's clip start, where the clip starts in ECG
-    seconds. A Kardia Card leaves `lead2` at zero; it is not read."""
-    df = pd.read_csv(path, usecols=["t_ref_ns", "lead1_mv"])
+    seconds. A Kardia Card leaves `lead2` at zero; it is not read.
+
+    The app zero-fills dropped BLE notifications so sample index stays proportional to time. Those holes would
+    read as 0 mV steps to the artefact and R-peak detectors, so runs of `HOLE_MIN_RUN` or more exact-zero raw
+    counts become NaN (the cleaning step bridges NaN; the artefact search fills it with the median).
+    `ponytail:` raw-zero heuristic; use gap positions instead if the app ever writes them."""
+    cols = pd.read_csv(path, nrows=0).columns
+    df = pd.read_csv(path, usecols=[c for c in ("t_ref_ns", "lead1_mv", "lead1_raw") if c in cols])
     if len(df) < 2:
         raise ValueError(f"{path.name}: fewer than 2 samples")
     t = df["t_ref_ns"].to_numpy(dtype=np.int64)
     fs = (len(t) - 1) * 1e9 / float(t[-1] - t[0])
+    mv = df["lead1_mv"].to_numpy(dtype=float, copy=True)
+    holes = _zero_runs(df["lead1_raw"].to_numpy()) if "lead1_raw" in df else np.zeros(mv.size, dtype=bool)
+    mv[holes] = np.nan
+    if not np.isfinite(mv).any():
+        raise ValueError(f"{path.name}: no signal (every sample is a zero-filled gap)")
     clip_start_s = None if clip_start_ref_ns is None else (int(clip_start_ref_ns) - int(t[0])) / 1e9
-    return {"samples_mv": df["lead1_mv"].to_numpy(dtype=float), "fs": fs, "t0_ref_ns": int(t[0]),
-            "clip_start_s": clip_start_s}
+    return {"samples_mv": mv, "fs": fs, "t0_ref_ns": int(t[0]), "clip_start_s": clip_start_s,
+            "n_hole_samples": int(holes.sum())}
 
 
 def load_ecg_source(pp: ParticipantPaths, cfg: Config, prefer: str = "atc", clip_id: str = "clip1") -> dict:
@@ -87,26 +112,29 @@ def load_ecg_source(pp: ParticipantPaths, cfg: Config, prefer: str = "atc", clip
     | None), digitiser (result | None), t0_ref_ns, clip_start_s, problems}.
 
     Order: the onboarding app's phone-clock BLE capture (`phone/<clip>_ecg_samples.csv`, D-047) when present,
-    then ATC, then PDF (`prefer="pdf"` swaps the last two)."""
+    then ATC, then PDF. `prefer="pdf"` skips the BLE capture and tries the PDF before the ATC."""
     atc_path, pdf_path = pp.ecg_atc(), pp.ecg_pdf()
     problems: list[str] = []
     ble = pp.phone_ecg_samples(clip_id)
-    if ble.exists():
-        app_sync = {}
+    if prefer != "pdf" and ble.exists():
+        app_sync: dict = {}
         if pp.phone_sync(clip_id).exists():
             try:
                 app_sync = json.loads(pp.phone_sync(clip_id).read_text(encoding="utf-8"))
             except (OSError, json.JSONDecodeError) as exc:
                 problems.append(f"app sync.json unreadable: {exc}")
-        win = app_sync.get("clip_window") or {}
+            if not isinstance(app_sync, dict):
+                problems.append("app sync.json is not a JSON object; clip window ignored")
+                app_sync = {}
+        win = app_sync.get("clip_window")
+        win = win if isinstance(win, dict) else {}
         try:
             got = read_phone_ecg(ble, win.get("clip_start_ref_ns"))
-        except (OSError, ValueError, KeyError) as exc:
+        except (OSError, ValueError, KeyError, TypeError) as exc:
             problems.append(f"phone ECG unreadable: {exc}")
         else:
-            missing = (app_sync.get("ecg") or {}).get("missing_samples_zero_filled")
-            if missing:
-                problems.append(f"phone ECG: {missing} BLE samples zero-filled")
+            if got["n_hole_samples"]:
+                problems.append(f"phone ECG: {got['n_hole_samples']} zero-filled BLE samples set to NaN")
             return {**got, "export_format": "ble_phone", "ecg_digitised": False, "source_file": ble.name,
                     "atc": None, "digitiser": None, "problems": problems}
     order = ("atc", "pdf") if prefer == "atc" else ("pdf", "atc")

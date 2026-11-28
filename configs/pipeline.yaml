@@ -46,6 +46,7 @@ sync:
     latency_unc_s: 0.015          # stated uncertainty of that delay (about one BLE connection interval)
     latency_flag_s: 0.05          # flag when the artefact-lift anchor disagrees with phone_clock by more than this
     pts_tol_s: 0.0005             # PTS <-> sensor-stamp match tolerance
+    pts_search_s: 2.0             # try captures this far into frames.csv as the partner of the first PTS (MediaRecorder skips ~0.7 s)
     pts_min_match_frac: 0.9
 
 window:

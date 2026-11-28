@@ -340,3 +340,13 @@ rationale, and what would change it. Provisional entries are the ones waiting on
   unchanged: `fine` still needs P1, P2 and HR cross-correlation agreement. **Not yet verified on hardware:**
   tested on simulated sets only (`tests/test_sync_phone_clock.py`); the PTS-equals-sensor-stamp behaviour of the
   OnePlus 12 encoder and the BLE delay must be checked on the first bench clips.
+  **Addendum (2026-11-29, after review).** Android writes MP4 PTS as the capture stamp minus constant offsets,
+  truncated to microseconds, but MediaRecorder drops leading frames (about 700 ms of an audio+video recording by
+  default), so the first PTS is some 20 captures into `frames.csv`; candidates are now searched over the first
+  `sync.ble_ecg.pts_search_s` (2 s). With locked exposure several whole-frame shifts match every PTS equally: the
+  bridge then breaks the tie by residual jitter, else by correlating the app's pre-encoder ROI luma
+  (`<clip>_roi.csv`) with the same region of the decoded mp4, else refuses (`phone_clock_bridge_ambiguous`) rather
+  than guess. `phone_clock` is also refused when it disagrees with the artefact anchor by more than
+  `latency_flag_s` or with the coarse anchor by more than the artefact may. Runs of 3 or more exact-zero raw counts
+  (the app's zero-filled BLE gaps) become NaN. The permanent fix is in the app: `setTimestampBase(SENSOR)` on
+  API 33+, or MediaCodec + MediaMuxer writing SENSOR_TIMESTAMP as PTS (separate change).

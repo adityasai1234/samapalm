@@ -179,6 +179,42 @@ def block_trace_rgb(frames_iter: Iterator[tuple[int, float, np.ndarray]], block:
 
 
 # --------------------------------------------------------------------------- phone helpers
+def _record_centre_luma(frames_iter, sink: dict, frac: float = 0.4):
+    """Pass frames through unchanged while storing the luma of the centred ``frac`` ROI per frame_idx, the same
+    region the app's pre-encoder tap (`<clip>_roi.csv`) averages, so the two can be compared (D-047)."""
+    for idx, pts, rgb in frames_iter:
+        h, w = rgb.shape[:2]
+        y0, x0 = int(h * (1 - frac) / 2), int(w * (1 - frac) / 2)
+        patch = rgb[y0:h - y0, x0:w - x0].reshape(-1, 3).astype(np.float32).mean(axis=0)
+        sink[int(idx)] = float(0.299 * patch[0] + 0.587 * patch[1] + 0.114 * patch[2])
+        yield idx, pts, rgb
+
+
+def phone_ecg_inputs(pp: ParticipantPaths, clip_id: str, ecg_res: Mapping | None, centre_luma: Mapping | None) -> dict | None:
+    """`phone_ecg` for `build_timeline` (D-047): ECG t0 and every captured frame's stamp on the phone clock, plus
+    the ROI tap and decoded luma that settle an ambiguous PTS bridge. None when any piece is missing or unreadable;
+    the sync step then uses the other anchors."""
+    frames_csv = pp.phone_frames(clip_id)
+    if not ecg_res or ecg_res.get("t0_ref_ns") is None or not frames_csv.exists():
+        return None
+    try:
+        ts = pd.read_csv(frames_csv, usecols=["sensor_ts_ns"])["sensor_ts_ns"].dropna().to_numpy(np.int64)
+    except (OSError, ValueError, KeyError, pd.errors.ParserError):
+        return None
+    if ts.size < 2:
+        return None
+    out = {"ecg_t0_ns": int(ecg_res["t0_ref_ns"]), "sensor_ts_ns": ts}
+    roi_path = pp.phone_roi(clip_id)
+    if centre_luma and roi_path.exists():
+        try:
+            roi = pd.read_csv(roi_path, usecols=["t_ref_ns", "y_mean"]).dropna()
+            out.update({"roi_t_ns": roi["t_ref_ns"].to_numpy(np.int64), "roi_y": roi["y_mean"].to_numpy(float),
+                        "decoded_y": dict(centre_luma)})
+        except (OSError, ValueError, KeyError, pd.errors.ParserError):
+            pass
+    return out
+
+
 def _phone_frames_factory(mp4: Path, n_max: int | None = None):
     from palmppg.ingest.phone import PhoneClipReader
 
@@ -452,11 +488,18 @@ def run_participant(layout: StudyLayout, study_id: str, work: WorkLayout, cfg: C
             fp = ffprobe_frame_pts(phone_mp4)
             out = {"pts": fp.pts_s, "fps": fp.fps_nominal, "is_vfr": fp.is_vfr, "n_frames": fp.n_frames, "led": None, "audio": None}
             blk = phone_meta.get("led_block") or cfg.get("sync.led_block.phone")
-            if blk:
-                reader = PhoneClipReader(phone_mp4)
-                fi, y, ch = block_trace_rgb(reader.iter_frames(), blk)
-                out["led"] = (fi, y)
-                out["led_channel"] = ch
+            want_luma = pp.phone_roi(clip_id).exists()
+            if blk or want_luma:
+                luma: dict[int, float] = {}
+                frames = _record_centre_luma(PhoneClipReader(phone_mp4).iter_frames(), luma)
+                if blk:
+                    fi, y, ch = block_trace_rgb(frames, blk)
+                    out["led"] = (fi, y)
+                    out["led_channel"] = ch
+                else:
+                    for _ in frames:
+                        pass
+                out["centre_luma"] = luma if want_luma else None
             try:
                 out["audio"] = extract_audio(phone_mp4)
             except Exception as exc:  # noqa: BLE001 - audio is optional for the video LED map
@@ -468,11 +511,9 @@ def run_participant(layout: StudyLayout, study_id: str, work: WorkLayout, cfg: C
             phone_inputs = got
 
     # phone clock (D-047): ECG stamped by the onboarding app on the same clock as the phone's frames
-    phone_ecg = None
-    frames_csv = pp.phone_frames(clip_id)
-    if ecg_res and ecg_res.get("t0_ref_ns") is not None and frames_csv.exists():
-        phone_ecg = {"ecg_t0_ns": int(ecg_res["t0_ref_ns"]),
-                     "sensor_ts_ns": pd.read_csv(frames_csv, usecols=["sensor_ts_ns"])["sensor_ts_ns"].to_numpy(np.int64)}
+    phone_ecg = log.run("phone_ecg_inputs", lambda: phone_ecg_inputs(pp, clip_id, ecg_res, phone_inputs.get("centre_luma")))
+    if ecg_res and ecg_res.get("duration_s"):
+        ecg_inputs["duration_s"] = float(ecg_res["duration_s"])
 
     led_pi = traces.get("led")
     thumb_pi = traces.get("thumb")

@@ -118,7 +118,9 @@ def test_process_ecg_prefers_phone_ble_capture_and_searches_from_the_clip_window
     pp = write_participant(tmp_path / "study", "SWHT-PP-003-0002", ecg_mv=x[:6000], clinician=CLINICIAN)
     pp.phone.mkdir(parents=True, exist_ok=True)
     t_ref = t0 + np.round(np.arange(x.size) * 1e9 / FS).astype(np.int64)
-    pd.DataFrame({"t_ref_ns": t_ref, "sample_idx": np.arange(x.size), "lead1_raw": 0, "lead2_raw": 0,
+    raw = np.round(x / 1.52587890625e-4).astype(int)
+    raw[raw == 0] = 1
+    pd.DataFrame({"t_ref_ns": t_ref, "sample_idx": np.arange(x.size), "lead1_raw": raw, "lead2_raw": 0,
                   "lead1_mv": x, "lead2_mv": 0.0}).to_csv(pp.phone_ecg_samples("clip1"), index=False)
     pp.phone_sync("clip1").write_text(json.dumps({"clip_window": {"clip_start_ref_ns": t0 + int(lead_in * 1e9)},
                                                   "ecg": {"missing_samples_zero_filled": 0}}))
@@ -131,3 +133,61 @@ def test_process_ecg_prefers_phone_ble_capture_and_searches_from_the_clip_window
     assert res["artefact"]["found"] and abs(res["artefact"]["onset_t_ecg_s"] - lift) < 0.05
     feats = json.loads((clip_dir / "ecg" / "ecg_features.json").read_text())
     assert feats["ecg_t0_ref_ns"] == t0 and feats["ecg_clip_start_s"] == pytest.approx(lead_in)
+
+
+
+def _ble_participant(tmp_path, cfg, sync_obj, hole_at_s=None):
+    lead_in, t0 = 10.0, 9_000_000_000_000
+    syn = simulated_ecg(duration_s=80.0, hr_bpm=70.0, rsa_bpm=2.0, noise_mv=0.01, seed=29)
+    lift = lead_in + cfg.get("study.video_seconds") - cfg.get("sync.p2.at_s_before_end") + 0.9
+    x, _ = add_lift_artefact(syn["x"], FS, lift, step_mv=3.0, ring_mv=1.5)
+    raw = np.round(x / 1.52587890625e-4).astype(int)
+    raw[raw == 0] = 1                                       # real signal never holds an exact-zero run
+    if hole_at_s is not None:                               # 200 ms BLE stall, zero-filled by the app
+        i = int(hole_at_s * FS)
+        raw[i:i + 60] = 0
+        x = x.copy()
+        x[i:i + 60] = 0.0
+    pp = write_participant(tmp_path / "study", "SWHT-PP-003-0003", ecg_mv=x[:6000], clinician=CLINICIAN)
+    pp.phone.mkdir(parents=True, exist_ok=True)
+    t_ref = t0 + np.round(np.arange(x.size) * 1e9 / FS).astype(np.int64)
+    pd.DataFrame({"t_ref_ns": t_ref, "sample_idx": np.arange(x.size), "lead1_raw": raw, "lead2_raw": 0,
+                  "lead1_mv": x, "lead2_mv": 0.0}).to_csv(pp.phone_ecg_samples("clip1"), index=False)
+    pp.phone_sync("clip1").write_text(json.dumps(sync_obj(t0, lead_in)))
+    return pp, lift, syn
+
+
+def test_zero_filled_ble_hole_becomes_nan_and_does_not_move_the_lift(tmp_path, cfg):
+    hole = 62.0                                             # inside the lift search window, before the lift
+    pp, lift, syn = _ble_participant(tmp_path, cfg, lambda t0, li: {"clip_window": {"clip_start_ref_ns": t0 + int(li * 1e9)}},
+                                     hole_at_s=hole)
+    clip_dir = WorkLayout(tmp_path / "work").clip("SWHT-PP-003-0003", "clip1")
+    res = process_ecg(pp, clip_dir, cfg)
+    assert any("60 zero-filled" in p for p in res["problems"])
+    assert res["artefact"]["found"] and abs(res["artefact"]["onset_t_ecg_s"] - lift) < 0.05
+    rp = pd.read_parquet(clip_dir / "ecg" / "rpeaks.parquet")["t_ecg_s"].to_numpy()
+    true = syn["r_times_s"][(syn["r_times_s"] > 15) & (syn["r_times_s"] < hole - 1)]
+    assert np.max(np.min(np.abs(rp[:, None] - true[None, :]), axis=0)) <= 0.010
+
+
+def test_non_object_app_sync_json_falls_back_to_default_search(tmp_path, cfg):
+    pp, _, _ = _ble_participant(tmp_path, cfg, lambda t0, li: [])
+    res = process_ecg(pp, WorkLayout(tmp_path / "work").clip("SWHT-PP-003-0003", "clip1"), cfg)
+    assert res["export_format"] == "ble_phone" and any("not a JSON object" in p for p in res["problems"])
+
+
+def test_prefer_pdf_skips_the_phone_capture(tmp_path, cfg):
+    pp, _, _ = _ble_participant(tmp_path, cfg, lambda t0, li: {})
+    res = process_ecg(pp, WorkLayout(tmp_path / "work").clip("SWHT-PP-003-0003", "clip1"), cfg, prefer="pdf")
+    assert res["export_format"] != "ble_phone"
+
+
+def test_bad_frames_csv_turns_phone_clock_off_instead_of_failing(tmp_path, cfg):
+    from palmppg.pipeline.run_participant import phone_ecg_inputs
+
+    pp, _, _ = _ble_participant(tmp_path, cfg, lambda t0, li: {})
+    pp.phone_frames("clip1").write_text("frame_idx,wall_ns\n0,1\n")          # no sensor_ts_ns column
+    assert phone_ecg_inputs(pp, "clip1", {"t0_ref_ns": 1}, None) is None
+    pp.phone_frames("clip1").write_text("frame_idx,sensor_ts_ns\n0,100\n1,13")  # truncated last row
+    got = phone_ecg_inputs(pp, "clip1", {"t0_ref_ns": 1}, None)
+    assert got is None or got["sensor_ts_ns"].size == 2

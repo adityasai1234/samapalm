@@ -9,7 +9,7 @@ from palmppg.ingest.timestamps import pts_to_sensor_offset
 from tests.test_sync_timeline import FPS, make_set
 
 S0 = 9_000_000_000_000          # phone CLOCK_BOOTTIME of the first captured frame
-PRE_ROLL = 5                    # frames captured before the encoder wrote its first one
+PRE_ROLL = 21                   # captures before the first mp4 frame (MediaRecorder skips ~700 ms)
 LATENCY = 0.025                 # true BLE transport delay of the ECG stamps
 DROPPED = [200, 201, 650, 1200]  # encoder drops: captured (frames.csv) but absent from the mp4
 
@@ -38,11 +38,11 @@ def _run(cfg, s, phone_ecg, pts, art=True):
 def test_bridge_matches_by_time_through_drops_and_pre_roll():
     gen = np.random.default_rng(0)
     pts = np.arange(1800) / 30.0 + gen.uniform(-5e-4, 5e-4, 1800)
-    sensor = np.concatenate([pts[0] - np.arange(5, 0, -1) / 30.0, pts])
+    sensor = np.concatenate([pts[0] - np.arange(21, 0, -1) / 30.0, pts])
     sensor_ns = 7_000_000_000 + np.round((sensor - sensor[0]) * 1e9).astype(np.int64)
     b = pts_to_sensor_offset(np.delete(pts, [10, 11, 900]), sensor_ns)
-    assert b["accepted"] and b["match_frac"] == 1.0
-    assert b["offset_s"] == pytest.approx(5 / 30.0 - pts[0], abs=1e-6)     # sensor_s = pts_s + offset
+    assert b["accepted"] and b["match_frac"] == 1.0 and not b["ambiguous"]
+    assert b["offset_s"] == pytest.approx(21 / 30.0 - pts[0], abs=1e-6)    # sensor_s = pts_s + offset
     bad = pts_to_sensor_offset(pts * 1.01, sensor_ns)      # a PTS clock that is not the sensor clock
     assert not bad["accepted"]
 
@@ -92,3 +92,58 @@ def test_without_phone_ecg_report_is_unchanged(cfg):
     _, a = _run(cfg, s1, None, pts)
     _, b = _run(cfg, s2, None, pts)
     assert a == b and a["ecg"]["phone_clock"] is None and a["offsets"]["ecg"]["method"] == "artefact_lift"
+
+
+POST_ROLL = 4
+
+
+def _regular_set(cfg, seed):
+    """Locked-exposure case: frame stamps exactly regular, PTS = stamps truncated to microseconds, captures both
+    before and after the encoded frames, so several whole-frame shifts match every PTS equally well."""
+    s = make_set(cfg, seed=seed)
+    n = len(s["phone_pts"])
+    s["phone_pts"] = np.floor(np.arange(n) / FPS * 1e6) / 1e6
+    pe, _ = _phone_ecg(s)
+    captures = np.arange(-PRE_ROLL, n + POST_ROLL) / FPS
+    pe["sensor_ts_ns"] = S0 + np.round((captures - captures[0]) * 1e9).astype(np.int64)
+    tr = s["truth"]
+    pts_ecg0 = (tr["ecg_offset"] - tr["phone_offset"]) / (1 + tr["phone_drift"])
+    pe["ecg_t0_ns"] = S0 + round((pts_ecg0 + PRE_ROLL / FPS + LATENCY) * 1e9)
+    return s, pe, {i: float(t) for i, t in enumerate(s["phone_pts"])}, captures
+
+
+def test_regular_frames_without_content_are_refused_not_guessed(cfg):
+    s, pe, pts, _ = _regular_set(cfg, 55)
+    b = pts_to_sensor_offset(list(pts.values()), pe["sensor_ts_ns"])
+    assert b["ambiguous"] and not b["accepted"] and len(b["candidates"]) > 1
+    tl, rep = _run(cfg, s, pe, pts)
+    assert "phone_clock_bridge_ambiguous" in rep["flags"] and tl.maps["ecg"].method == "artefact_lift"
+
+
+def test_regular_frames_are_settled_by_roi_content(cfg):
+    s, pe, pts, captures = _regular_set(cfg, 56)
+    gen = np.random.default_rng(3)
+    roi_y = 120 + np.cumsum(gen.normal(0, 0.5, captures.size))        # palm luma at every capture
+    pe.update({"roi_t_ns": pe["sensor_ts_ns"], "roi_y": roi_y,
+               "decoded_y": {i: roi_y[i + PRE_ROLL] + gen.normal(0, 0.05) for i in pts}})   # what survived H.264
+    tl, rep = _run(cfg, s, pe, pts, art=False)
+    assert tl.maps["ecg"].method == "phone_clock" and rep["ecg"]["phone_clock"]["bridge"]["resolved_by"] == "roi_content"
+    assert abs(tl.maps["ecg"].offset_s - (s["truth"]["ecg_offset"] + LATENCY)) < 0.006
+
+
+def test_phone_clock_contradicted_by_artefact_is_not_used(cfg):
+    s = make_set(cfg, seed=57)
+    pe, pts = _phone_ecg(s, latency=0.080)                 # BLE fit 80 ms off
+    tl, rep = _run(cfg, s, pe, pts)
+    assert tl.maps["ecg"].method == "artefact_lift" and "ble_latency_outside_tolerance" in rep["flags"]
+    assert rep["ecg"]["ble_latency_estimate_s"] == pytest.approx(0.080, abs=0.5 / FPS + 0.006)
+    assert not rep["ecg"]["phone_clock"]["used"]
+
+
+def test_coverage_uses_the_real_ecg_length(cfg):
+    s = make_set(cfg, seed=58)
+    pe, pts = _phone_ecg(s)
+    s["ecg"]["duration_s"] = 80.0
+    _, rep = _run(cfg, s, pe, pts)
+    lo, hi = rep["ecg"]["coverage_ref_s"]
+    assert hi - lo == pytest.approx(80.0)

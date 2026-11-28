@@ -158,44 +158,89 @@ def phone_frame_times(pts_s: Sequence[float] | np.ndarray, clockmap: ClockMap | 
     return out
 
 
+def _bridge_score(pts: np.ndarray, sensor: np.ndarray, off: float, tol_s: float) -> dict:
+    """Score one candidate offset: hits within ``tol_s`` of a capture, refined offset, median |residual|."""
+    q = pts + off
+    k = np.clip(np.searchsorted(sensor, q), 1, sensor.size - 1)
+    near = np.where(np.abs(sensor[k - 1] - q) < np.abs(sensor[k] - q), sensor[k - 1], sensor[k])
+    resid = near - q
+    hit = np.abs(resid) <= tol_s
+    med = float(np.median(resid[hit])) if hit.any() else 0.0
+    r = np.abs(resid[hit] - med)
+    return {"offset_s": float(off + med), "hits": int(hit.sum()), "mad_s": float(np.median(r)) if r.size else np.inf,
+            "residual_max_s": float(r.max()) if r.size else None}
+
+
 def pts_to_sensor_offset(pts_s: Sequence[float] | np.ndarray, sensor_ts_ns: Sequence[int] | np.ndarray,
-                         tol_s: float = 0.0005, n_candidates: int = 15, min_match_frac: float = 0.9) -> dict:
+                         tol_s: float = 0.0005, search_s: float = 2.0, min_match_frac: float = 0.9,
+                         tie_ratio: float = 0.5) -> dict:
     """Offset that puts container PTS on the phone's sensor clock: ``sensor_s = pts_s + offset_s``.
 
-    ``sensor_s`` is seconds from the first ``sensor_ts_ns`` (``<clip>_frames.csv``, every *captured* frame, so it
-    may hold frames the encoder dropped). Matching is by time, never by index: each candidate offset
-    ``sensor[j] - pts[0]`` for the first ``n_candidates`` captures is scored by the fraction of PTS that land
-    within ``tol_s`` of a capture, and the best one is refined to the median residual of its matches.
-    ``accepted`` needs ``match_frac >= min_match_frac``; Android MediaRecorder PTS are normally the sensor stamps
-    re-based, which this checks rather than assumes.
+    ``sensor_s`` is seconds from the first ``sensor_ts_ns`` (``<clip>_frames.csv``: every *captured* frame).
+    Android writes MP4 PTS as the capture stamp minus constant offsets, truncated to microseconds, but drops
+    leading frames (MediaRecorder skips ~700 ms of an audio+video recording by default), so the MP4's first
+    frame is some way into ``frames.csv`` and matching by index or "first frame" is wrong (D-047). Every capture
+    in the first ``search_s`` is tried as the partner of ``pts[0]``; candidates are scored by PTS landing within
+    ``tol_s`` of a capture. With regular frames several whole-frame shifts tie on that count, so the tie is broken
+    by the median |residual| (real jitter survives the truncation) only when the best is under ``tie_ratio`` x
+    the runner-up; otherwise ``ambiguous`` is set, ``accepted`` is False and ``candidates`` lists the tied offsets
+    for ``resolve_bridge_by_content``.
     """
     pts = np.asarray(pts_s, dtype=float).reshape(-1)
     ts = np.sort(np.asarray(sensor_ts_ns, dtype=np.int64).reshape(-1))
     out = {"offset_s": None, "match_frac": 0.0, "n_matched": 0, "n_pts": int(pts.size), "tol_s": float(tol_s),
-           "residual_max_s": None, "accepted": False}
-    if pts.size == 0 or ts.size == 0:
+           "residual_max_s": None, "accepted": False, "ambiguous": False, "resolved_by": None, "candidates": []}
+    if pts.size == 0 or ts.size < 2:
         return out
     sensor = (ts - ts[0]) / 1e9
-    # ponytail: brute force over a few candidates; fine at a clip's ~1,800 frames
-    best = None
-    for j in range(min(n_candidates, sensor.size)):
-        off = sensor[j] - pts[0]
-        q = pts + off
-        k = np.clip(np.searchsorted(sensor, q), 1, sensor.size - 1)
-        near = np.where(np.abs(sensor[k - 1] - q) < np.abs(sensor[k] - q), sensor[k - 1], sensor[k])
-        resid = near - q
-        hit = np.abs(resid) <= tol_s
-        if best is None or hit.sum() > best[1].sum():
-            best = (off, hit, resid)
-    off, hit, resid = best
-    if hit.any():
-        off = float(off + np.median(resid[hit]))
-        resid = resid - np.median(resid[hit])
-    frac = float(hit.mean())
-    out.update({"offset_s": float(off), "match_frac": frac, "n_matched": int(hit.sum()),
-                "residual_max_s": float(np.max(np.abs(resid[hit]))) if hit.any() else None,
-                "accepted": bool(frac >= min_match_frac)})
+    # ponytail: brute force over ~60 candidates x 1,800 frames; fine per clip
+    scores = [_bridge_score(pts, sensor, sensor[j] - pts[0], tol_s)
+              for j in range(int(np.searchsorted(sensor, search_s, side="right")))]
+    best_hits = max(s["hits"] for s in scores)
+    tied = sorted((s for s in scores if s["hits"] >= best_hits - max(2, 0.002 * pts.size)), key=lambda s: s["mad_s"])
+    if len(tied) == 1:
+        how = "count"
+    elif tied[0]["mad_s"] < tie_ratio * tied[1]["mad_s"]:
+        how = "residual"
+    else:
+        how = None
+    chosen = tied[0]
+    frac = chosen["hits"] / pts.size
+    out.update({"offset_s": chosen["offset_s"], "match_frac": float(frac), "n_matched": chosen["hits"],
+                "residual_max_s": chosen["residual_max_s"], "ambiguous": how is None, "resolved_by": how,
+                "candidates": [s["offset_s"] for s in tied],
+                "accepted": bool(frac >= min_match_frac and how is not None)})
     return out
+
+
+def resolve_bridge_by_content(candidates: Sequence[float], pts_s, decoded_y, roi_t_s, roi_y, tol_s: float = 0.0005,
+                              min_corr: float = 0.5, min_margin: float = 0.1) -> dict:
+    """Pick the whole-frame shift by image content: correlate the first differences of the decoded mp4 luma
+    (``decoded_y``, one per ``pts_s``) with the pre-encoder ROI tap (``roi_y`` at ``roi_t_s``, phone-sensor
+    seconds on the same origin as ``pts_to_sensor_offset``) under each candidate offset. Resolved when the best
+    correlation is at least ``min_corr`` and beats the runner-up by ``min_margin``."""
+    pts = np.asarray(pts_s, dtype=float)
+    dy = np.asarray(decoded_y, dtype=float)
+    rt = np.asarray(roi_t_s, dtype=float)
+    order = np.argsort(rt)
+    rt, ry = rt[order], np.asarray(roi_y, dtype=float)[order]
+    corrs = []
+    for off in candidates:
+        q = pts + off
+        k = np.clip(np.searchsorted(rt, q), 1, rt.size - 1)
+        j = np.where(np.abs(rt[k - 1] - q) < np.abs(rt[k] - q), k - 1, k)
+        ok = (np.abs(rt[j] - q) <= tol_s) & np.isfinite(dy)
+        a, b = np.diff(dy), np.diff(ry[j])
+        both = ok[1:] & ok[:-1]
+        c = float(np.corrcoef(a[both], b[both])[0, 1]) if both.sum() > 10 else float("nan")
+        corrs.append(c)
+    cs = np.nan_to_num(np.array(corrs), nan=-1.0)
+    if cs.size == 0:
+        return {"resolved": False, "offset_s": None, "corrs": corrs}
+    i = int(np.argmax(cs))
+    second = float(np.max(np.delete(cs, i))) if cs.size > 1 else -1.0
+    ok = bool(cs[i] >= min_corr and cs[i] - second >= min_margin)
+    return {"resolved": ok, "offset_s": float(candidates[i]) if ok else None, "corrs": corrs}
 
 
 # --------------------------------------------------------------------------- parquet helpers

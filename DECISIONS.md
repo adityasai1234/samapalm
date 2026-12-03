@@ -350,3 +350,107 @@ rationale, and what would change it. Provisional entries are the ones waiting on
   `latency_flag_s` or with the coarse anchor by more than the artefact may. Runs of 3 or more exact-zero raw counts
   (the app's zero-filled BLE gaps) become NaN. The permanent fix is in the app: `setTimestampBase(SENSOR)` on
   API 33+, or MediaCodec + MediaMuxer writing SENSOR_TIMESTAMP as PTS (separate change).
+
+- **D-048 (2026-11-29) The live rhythm flag is a stateless beat-interval rule, judged on episode-labelled data,
+  and its specificity target is fixed before the ECGFounder veto is tried.** `palmppg/rhythm/live.py::analyse`
+  is one pure function over the ECG buffer, called every second live (120 s buffer) and once offline, so live
+  equals offline by construction; nothing is carried between calls. Gaps arrive as NaN and no interval spans one.
+  Polarity is decided from the first clean 10 s of the buffer, band-passed on its own because `ecg_bandpass` is
+  zero-phase over its whole input; the per-call whole-buffer decision flipped on 2.5% of CinC 2017 strips as the
+  buffer grew, this one on 0.5%. The flag is the Dash et al. (2009) triple from `quality/onsite.py` (imported,
+  not edited) with the turning-point test as a z-limit; 5-fold CV on CinC 2017 (`tools/tune_rhythm.py`, folds by
+  record because CinC has no subject IDs) moved it from 1.96 to 2.58 and left 0.1 and 0.7, which are now the
+  defaults. The output is for the operator only and never names a rhythm (D-037); every flag shown is to be
+  logged once the app displays it, because it is a new information path that could sway a re-shoot or the
+  clinician's read.
+  **Gate, and how it changed.** Step 0 (RHYTHM_PLAN.md) gated on CinC: AF sensitivity >= 85% and Normal false
+  flags <= 5% on 30 s windows. CV on CinC gave 77.6% +/- 2.3 and 4.9%. The same thresholds, untuned, gave 96.5% on
+  pure-AF windows of CPSC 2021, whose AF is labelled by episode, where CinC labels whole recordings, so a CinC "AF"
+  window can hold sinus beats. **After seeing those results** the sensitivity gate moved to CPSC 2021: AF
+  sensitivity on episode-labelled 30 s windows >= 85%, with Normal false flags on CinC <= 5%. This is a post-hoc
+  change of data source, made for that labelling reason; the threshold itself is unchanged. A specificity target
+  is added now, before any ECGFounder result exists: **non-AF false flags on CPSC 2021 <= 10%** (30 s windows,
+  95% CI by resampling patients). At the time of writing the timing rule with the relabel below gives 93.0%
+  (90.9-94.8) sensitivity, 3.2% Normal false flags on CinC, and 12.2% (8.0-17.1) non-AF false flags on CPSC: the
+  sensitivity gate passes and the specificity target does not.
+  **Relabel (PROVISIONAL).** A run of 6 or more short/long interval pairs with ratio < 0.8 is `alternating`, never
+  `irregular`. When the Dash flag is on and the window holds 3 or more early pairs (an interval under 0.8 x its
+  local median, `beats/pat.py::local_median_deviation`, followed by one over its local median), both intervals of
+  each pair are removed and the rest re-scored with the same thresholds; if it is regular the window is
+  `frequent_early`. Re-scoring needs at least 16 intervals left. On CinC this halved Other false flags (13.5% to
+  7.1%) for 3 points of AF sensitivity (77.6% to 74.4%); on CPSC it cut non-AF false flags from 20.9% to 12.2%
+  for 3.5 points (96.5% to 93.0%). **Tuning targets:** the 16-interval floor (entropy over 16 bins from 16 values
+  is very noisy), the 0.8 ratio and the 6-pair run have no paper or measurement behind them.
+  **Limits.** CPSC 2021 is ambulatory Holter lead I at 200 Hz, not a Kardia strip; 792 windows that straddle an AF
+  onset or offset were excluded, so detection latency is not measured; false flags cluster in a few ectopy-heavy
+  patients (75 non-AF patients), so the pilot needs many such patients to pin the rate down. Results and scripts:
+  `work/rhythm/cinc2017/2026-11-29/`, `work/rhythm/checks/2026-11-29/` (git-ignored).
+  **Addendum (2026-11-30): ECGFounder veto, judged against the targets above, which were written before it ran.**
+  A flagged window keeps its flag only if ECGFounder's ATRIAL FIBRILLATION probability, mean over its three 10 s
+  sub-windows (the label's fixed rule), is >= 0.78, the CinC-calibrated threshold of D-046, fixed before the run.
+  On CPSC 2021, 30 s windows, 95% CI by resampling patients: non-AF false flags 12.2% (8.3-16.8) without the
+  veto, **1.7% (0.6-3.2)** with it; AF sensitivity 93.0% (90.8-94.8) without, **92.4% (89.8-94.2)** with it.
+  Both targets are met, so the operator flag is the timing rule followed by the ECGFounder veto. Every
+  flagged non-AF window was scored (3,005); flagged AF windows were sampled, at most 40 per patient (1,609 of
+  14,083), and each patient's kept share scaled to its flagged count. Other thresholds were printed for
+  information only and played no part in the choice. **Costs and limits:** the veto needs the model, so where
+  the graph is absent (the ordinary APK, D-039) the flag falls back to the timing rule and says so; on the Mac
+  GPU (MPS) a re-run on 2026-12-02 scored the same 4,614 windows in 6 min, about 0.08 s per 30 s window (the
+  first run was slower, most likely because a package install was running alongside it), and the phone's speed
+  for one veto (three 10 s windows through the existing ONNX path) is not yet measured. Whether ECGFounder's
+  training data includes CPSC 2021 was not checked. The veto stays operator-only (D-039) and never names a rhythm
+  on the participant summary (D-037). Script and result: `work/rhythm/checks/2026-11-30/` (git-ignored).
+  **Addendum (2026-12-02): audit of the veto result; limits only, nothing in the rule changed.** Check 3
+  reproduces exactly from its per-window rows. Patient-weighted, AF sensitivity with the veto is 88.1% (median
+  94.3%) and non-AF false flags 2.6% (median 0%). The three 10 s sub-windows agree across 0.78 on 95% of flagged AF
+  windows. Limits: (1) **the timing rule caps sensitivity.** On CinC 2017 Kardia strips with at least 32 intervals,
+  timing alone catches 74.9% of AF, timing plus veto 72.5%, ECGFounder alone 91.3% (Normal false flags 3.2%, 0.3%,
+  1.2%; Other 8.0%, 3.0%, 9.8%); a veto only removes flags, so AF the timing rule misses is lost. Both CinC figures
+  are in-sample (0.78 and `tp_z_max` were fitted there), so this is a hypothesis, not a result. (2) **Repeated
+  looks.** Checked every 5 s on a growing buffer from 30 s to 80 s, timing only: non-AF segments flag at some look
+  16.5% of the time against 8.3% at one 30 s look, and the flag switches on and off in 14% of non-AF and 38% of AF
+  segments. How the veto and the display apply to a growing buffer (flag latched once shown, or shown only at the
+  end of the clip) is not decided. (3) **The 1.7% leaves out:** noise (25.4% of scored CinC noise strips still
+  flag after the veto; CPSC has no noise class); a few patients (29 of 75 non-AF patients keep a false flag, the top
+  three hold about two-thirds of them, and for patient 89 the veto keeps 42%); BLE gaps (CPSC has none, so the gap
+  handling has run on simulated data only). (4) The veto is not yet in `live.py` and has no test. By 80 s, 100% of
+  AF and 99.8% of non-AF segments reach 32 intervals, so coverage is not a limit for study clips. Unexplained: AF
+  sensitivity of timing alone is 88.7% at 60 s but 85.6% at 80 s. Scripts and reports:
+  `work/rhythm/checks/2026-12-02/` (git-ignored).
+
+- **D-049 (2026-12-02) Test ECGFounder alone as the rhythm flag on CPSC 2021, with its targets fixed before the
+  run; the operator flag is shown once, at the end of the clip.** D-048's audit found the timing rule caps
+  sensitivity on Kardia strips (74.9% vs 91.3% for ECGFounder alone, both in-sample on CinC). "ECGFounder OR
+  timing" is not tested: it flags everything the timing rule flags, which alone is 12.2% non-AF false flags on
+  CPSC, so it cannot meet the target below. **Training data:** the ECGFounder paper (arXiv 2410.04133, Section 2.4)
+  trains the single-lead model on lead I of HEEDB only (US clinical 10 s ECGs); CPSC 2021 is not named in it
+  (CPSC 2018 appears only as a linear-probing benchmark), so CPSC 2021 is treated as unseen. Part of the
+  supplement was read through a summary only. **Rule tested:** a 30 s window is flagged if ECGFounder's ATRIAL
+  FIBRILLATION probability, mean over its three 10 s sub-windows, is >= 0.78 (D-046, fixed; no other threshold is
+  looked at for the decision). **Denominator:** every pure AF and every pure non-AF 30 s window of CPSC 2021,
+  including those with fewer than 32 intervals; windows straddling an onset or offset are excluded. On that
+  denominator the current rule (timing + veto) gives 72.8% AF and 1.1% non-AF false flags
+  (`work/rhythm/checks/2026-12-02/report.txt`). The 4,614 windows already scored in check 4 are reused, not
+  re-run. **Targets (judged on the pooled window rates, point estimates):** AF sensitivity >= 95% **and** non-AF
+  false flags <= 5%. 95% CIs by resampling patients and per-patient means are reported, not judged. If both are
+  met, ECGFounder alone (with a signal-quality gate still to be designed) replaces timing + veto as the candidate
+  for the operator flag; if not, D-048 stands. **Known limit:** ECGFounder alone flagged 31% of scored noisy CinC
+  strips, so on its own it needs a signal-quality gate; CPSC has no noise class to measure this. **Display (from
+  D-048 audit, gap 2):** the operator sees the flag once, at the end of the clip, computed on the full buffer
+  (about 80 s); the live per-second result is not shown. The false-flag rate that counts is therefore the
+  end-of-clip one: 7.8% for timing alone at 80 s on CPSC non-AF segments (veto not applied in that check), not the
+  8.3% of a single 30 s look. Script and result: `work/rhythm/checks/2026-12-02-d049/` (git-ignored).
+  **Result (2026-12-03), at the pre-set targets only:** AF sensitivity **99.0%** (98.2-99.6; 19,225 windows, 51
+  patients; per-patient mean 95.4%, median 100%) and non-AF false flags **2.7%** (1.2-4.7; 36,904 windows, 76
+  patients; per-patient mean 4.4%, median 0%). Both targets are met, so ECGFounder alone replaces timing + veto as
+  the candidate operator flag, pending the signal-quality gate (to be specified, with its own targets, before it
+  is tested) and the phone timing. The upper CI bound for false flags (4.7%) sits just under the 5% target. The
+  run scored 51,515 new windows in 6.6 h on MPS (about 0.46 s each, against 0.08 s in check 4; the cause, such
+  as the machine sleeping, was not checked). `work/rhythm/checks/2026-12-02-d049/result.json`.
+  **Limits of the result (2026-12-03).** (a) On the windows the timing rule can score (at least 32 intervals),
+  ECGFounder alone gives 99.1% AF sensitivity and 3.2% non-AF false flags against 92.4% and 1.7% for timing +
+  veto; the gain does not come mainly from unscored windows, and false flags roughly double. (b) The test used
+  30 s windows; the display is one flag at the end of the clip on about 80 s, which is not yet tested. (c) On CinC
+  2017 (Kardia, in-sample for 0.78) ECGFounder alone flags 9.8% of Other and 31% of noisy strips; CPSC has neither
+  class, so the CPSC pass may not carry to the study device. (d) Without the model (the ordinary APK, D-039) there
+  is no ECGFounder and no veto, so the flag falls back to the timing rule alone and says so.

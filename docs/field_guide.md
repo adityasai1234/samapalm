@@ -53,7 +53,9 @@ server; it works offline from the last counts it had.
 
 ## The Kardia recording
 
-* If the Kardia was streaming over Bluetooth during the clip, the app has the ECG already.
+* If the Kardia was streaming over Bluetooth during the clip, the app has the ECG already. This is the best way to
+  record: the ECG and the phone video share the phone's clock. Keep the rig's LED and buzzer in view of the phone
+  so that clock can be tied to the Pi.
 * Otherwise, take the recording in the Kardia app, then either **Share** it from the Kardia app and pick this
   participant and clip, or use **Import Kardia ECG** on the clip screen.
 * Enter what the Kardia app itself showed under *What the Kardia app showed*, and its heart rate. That is the

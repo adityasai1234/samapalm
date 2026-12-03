@@ -38,6 +38,13 @@ it exists: both streams are stamped with `SystemClock.elapsedRealtimeNanos` (CLO
 ECG to the video is subtraction rather than a marker fit. The phone-to-Pi leg is unchanged and still needs the
 LED block and the beep on the audio track, exactly as in route (a).
 
+The one catch is the mp4 itself (D-047): its PTS are the capture stamps minus constant offsets, but MediaRecorder
+drops leading frames (about 700 ms of an audio+video recording by default), so the first mp4 frame is not the first
+row of `<clip>_frames.csv` and must never be matched by index. The ingest matches by time
+(`palmppg.ingest.timestamps.pts_to_sensor_offset`) and, when frames are too regular to pick the shift, by the
+`<clip>_roi.csv` luma. Setting `OutputConfiguration.setTimestampBase(TIMESTAMP_BASE_SENSOR)` (API 33+) or muxing
+with MediaCodec + MediaMuxer and writing SENSOR_TIMESTAMP as PTS would remove the guesswork; not done yet.
+
 What it does per clip:
 
 - Camera2 session over the preview surface, a `MediaRecorder` surface at 1920x1080 / 30 fps / H.264 with AAC

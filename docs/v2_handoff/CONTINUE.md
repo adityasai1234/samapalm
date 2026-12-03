@@ -52,3 +52,10 @@ Branch `wip/onboarding-v2`, merged to `master` once CI is green. Read `docs/onbo
 * `cd android && ./gradlew :app:assembleDebug` on a machine with the Android SDK. `compile_app.sh` here is the
   older SDK-free compile check and is no longer needed when the SDK is present.
 * The ECGFounder weights are 370 MB and the exported graph 123 MB: neither is in the repository.
+
+## Update 2026-11-29: ECG timing through the phone clock (D-047)
+* `phone/<clip>_ecg_samples.csv` is now the first ECG source; `build_timeline(..., phone_ecg=...)` maps it with
+  method `phone_clock` (ECG -> phone sensor clock -> mp4 PTS -> Pi reference). Tests: `tests/test_sync_phone_clock.py`.
+* Still open: run 10-20 bench clips (Card + OnePlus + Pi with the LED/buzzer visible), check `sync.json` shows
+  `phone_clock`, `bridge.match_frac` near 1 and a steady `ble_latency_estimate_s`, then set
+  `sync.ble_ecg.latency_s`. App-side follow-up: `setTimestampBase(SENSOR)` so the mp4 carries sensor stamps.

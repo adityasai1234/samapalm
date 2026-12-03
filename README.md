@@ -33,6 +33,11 @@ the first real Kardia ATC export to confirm the parser layout (D-007), the Media
 SiamQuality weights for E10, the hardware bench trials for step 2, and the SQI threshold freeze at step 3 from bench
 null recordings (D-025).
 
+ECG timing (D-047, 2026-11-29): the onboarding app's Kardia Card capture (`phone/<clip>_ecg_samples.csv`) is now the
+first ECG source and is placed on the reference clock through the phone's own clock (`phone_clock`), with the thumb
+artefact as an independent check and fallback. Tested on simulated sets only; the first bench clips must confirm the
+OnePlus PTS bridge and set `sync.ble_ecg.latency_s` from `ble_latency_estimate_s` in `sync.json`.
+
 ## Two tracks, enforced in code
 
 | track | may use | may be called |
@@ -58,8 +63,11 @@ Every figure and table regenerates from `palmppg reports build`. Experiments are
 ## Environment
 
 ```
-uv venv .venv && uv pip install --python .venv/bin/python -r environment.lock && uv pip install --python .venv/bin/python -e .
-.venv/bin/python -m pytest tests -q          # must be green on simulated data before any real data is touched
+uv venv .venv && uv pip install --python .venv/bin/python -r environment.lock && uv pip install --python .venv/bin/python -e ".[dev]"
+# macOS: environment.lock pins Linux-only CUDA wheels; skip it and run only the second install
+.venv/bin/python -m pytest tests            # must be green on simulated data before any real data is touched
+# macOS: add --deselect tests/test_capture_pi.py --deselect tests/test_capture_sync_marker.py --deselect tests/test_capture_offload.py (Linux-only)
+# addopts already has -q; a second -q hides the pass/fail summary
 docker build -t palmppg . && docker run --rm palmppg --help
 ```
 

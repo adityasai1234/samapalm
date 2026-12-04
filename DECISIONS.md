@@ -454,3 +454,23 @@ rationale, and what would change it. Provisional entries are the ones waiting on
   2017 (Kardia, in-sample for 0.78) ECGFounder alone flags 9.8% of Other and 31% of noisy strips; CPSC has neither
   class, so the CPSC pass may not carry to the study device. (d) Without the model (the ordinary APK, D-039) there
   is no ECGFounder and no veto, so the flag falls back to the timing rule alone and says so.
+
+- **D-050 (2026-12-04) Signal-quality gate for ECGFounder alone. Targets fixed before the run; the model is not
+  re-scored.** A strip or 30 s window is flagged only when its stored AF probability is >= 0.78 (D-046, the only
+  threshold) and the gate does not abstain. An abstention is not a flag: on AF it counts as a miss, on non-AF and
+  on noise it counts as not a false flag. The gate abstains when any of these hold. The first three are read from
+  `quality/onsite.py` with the default `EcgQualityConfig` (that file is not edited): (1) `flat_frac` > 0.30, the
+  existing retake flat-line cut; (2) clipped fraction > 0.05, where a sample is clipped when it equals the
+  window's minimum or maximum and that value holds for at least 10 samples in a row (a constant window is fully
+  clipped); (3) `ksqi` < 5.0, the existing kurtosis cut, when `ksqi` is defined. (4) Sub-window disagreement:
+  when `n_sub` >= 2 and both `p_min` and `p_max` are stored, abstain if `p_max - p_min` > 0.40. Rule 4 does not
+  apply to the CPSC targets: `work/rhythm/checks/2026-12-02-d049/windows.csv` stores only `p_mean`. It applies to
+  CinC rows in `cinc_strips_all.csv` that already have `p_min` and `p_max`. CinC uses `p_mean_all` (every strip);
+  CPSC uses `p_mean`. Probabilities are not recomputed. **Targets (point estimates):** CinC 2017 class `~`
+  (noisy) flagged <= 10%; on the D-049 pure-window denominator, CPSC AF sensitivity >= 95% and non-AF false
+  flags <= 5%. Patient-resampled CIs are reported, not judged. Script:
+  `work/rhythm/checks/2026-12-04-d050/` (git-ignored).
+  **Result (2026-12-04), at the pre-set targets only:** not met. CinC noise is flagged **25.4%** (71 of 279),
+  above the 10% target. On the D-049 denominator the CPSC targets are met: AF sensitivity **95.3%** (91.9-97.9;
+  19,225 windows, 51 patients) and non-AF false flags **2.6%** (1.2-4.5; 36,904 windows, 76 patients). The gate
+  does not replace the open signal-quality problem from D-049. `work/rhythm/checks/2026-12-04-d050/result.json`.
